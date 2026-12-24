@@ -100,6 +100,10 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    pub(crate) fn binds_receiver(&self, pin: &str, binding: &str, reads: &[String]) -> bool {
+        self.pin == pin && self.binding == binding && self.reads == reads
+    }
+
     pub fn direction(&self) -> Direction {
         Direction {
             reads: self.reads.len(),
@@ -241,7 +245,7 @@ pub struct ProbeAnchor {
     pub frame_key: String,
 }
 
-fn check_pinned(value: &Value, limit: usize, pin: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn check_pinned(value: &Value, limit: usize, pin: &str) -> io::Result<Vec<u8>> {
     let raw = bytes(value, limit)?;
     ensure(
         hex(&hash(&raw)) == pin,

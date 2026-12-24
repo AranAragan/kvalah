@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LauncherBinding {
     pub parent_pid: u32,
@@ -23,6 +23,8 @@ pub struct Observation {
     pub observed_reads: usize,
     pub exited_ns: u64,
     pub empty_job_ns: u64,
+    #[serde(skip)]
+    pub(crate) before_resume_ns: u64,
 }
 
 fn require(condition: bool, reason: &'static str) -> io::Result<()> {
@@ -117,7 +119,8 @@ pub fn verify(
     )?;
     let exited_ns = time(terminal, "exited_ns")?;
     let empty_job_ns = time(terminal, "observed_ns")?;
-    let mut observed_ns = time(launch, "observed_ns")?;
+    let before_resume_ns = time(launch, "observed_ns")?;
+    let mut observed_ns = before_resume_ns;
     let mut cumulative_bytes = number(launch, "process_read_bytes")?;
     for (index, (read, row)) in middle.iter().zip(&scored.rows).enumerate() {
         let fragment = &row["fragment_read"];
@@ -165,6 +168,7 @@ pub fn verify(
         observed_reads: middle.len(),
         exited_ns,
         empty_job_ns,
+        before_resume_ns,
     })
 }
 

@@ -8,7 +8,7 @@ pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},
-    ci_evidence, short_campaign,
+    ci_evidence, isolation_chain, short_campaign,
     short_pages::Role,
     traffic_evidence::{self, Direction, ProbeAnchor},
 };
@@ -113,6 +113,7 @@ struct InspectionOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     unsigned_request: Option<ApprovalRequest>,
     traffic_primary: PrimaryTraffic,
+    isolation_primary: Verification,
     ci_primary: Verification,
     quality_primary: Verification,
     #[serde(rename = "FULL_RUN_ALLOWED")]
@@ -365,6 +366,66 @@ fn read_closed_reference(authority: &Directory) -> io::Result<Vec<u8>> {
         })
 }
 
+pub(crate) fn primary_isolation(
+    evidence: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
+    anchors: &Anchors,
+) -> io::Result<()> {
+    let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
+    let anchor = anchors
+        .isolation_probe
+        .as_ref()
+        .ok_or_else(|| unavailable("independent isolation anchors missing"))?;
+    let traffic_anchor = anchors
+        .traffic_probe
+        .as_ref()
+        .ok_or_else(|| unavailable("isolation requires the same anchors as primary traffic"))?;
+    let load = |source: &str| -> io::Result<serde_json::Value> {
+        let raw = documents.get(source).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{source} document missing"),
+            )
+        })?;
+        Ok(serde_json::from_slice(raw)?)
+    };
+    let build = load("build")?;
+    let build_anchor: isolation_chain::IsolationAnchor =
+        serde_json::from_value(build["isolation_probe"].clone())?;
+    if &build_anchor != anchor
+        || anchor.broker.generation != traffic_anchor.generation
+        || anchor.broker.route != traffic_anchor.route
+        || anchor.broker.certificate_sha256 != traffic_anchor.broker_pin
+        || anchor.broker.binary_sha256 != anchors.scope.helper
+        || anchor.cuda.receipt.receipt_sha256 != traffic_anchor.accepted_sha256
+        || anchor.cuda.receipt.frame_key != traffic_anchor.frame_key
+        || anchor.cuda.receipt.desktop != anchors.scope.desktop
+        || anchor.receivers.iter().any(|(role, receiver)| {
+            anchors.partner_pins.get(role.name()) != Some(&receiver.provider_cert_sha256)
+                || receiver.binary_sha256 != anchors.scope.helper
+        })
+    {
+        return Err(io::Error::other(
+            "isolation anchors differ from the build, receipt or verified provider scope",
+        ));
+    }
+    let traffic = load("traffic")?;
+    let isolation = load("isolation")?;
+    let chain = isolation_chain::verify(&traffic, transcripts, anchor, |member, limit| {
+        evidence
+            .read(member, limit)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing isolation primary file ({member})"),
+                )
+            })
+    })?;
+    chain.verify_summary(&isolation)
+}
+
 pub(crate) fn primary_quality(
     evidence: &Directory,
     authority: &Directory,
@@ -574,6 +635,17 @@ fn inspect(
             directions: None,
         },
     };
+    let isolation_primary = match primary_isolation(evidence, &documents, &checked, anchors) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "five isolated process identities, fragment reads and empty Jobs verified"
+                .into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let ci_primary = match primary_ci(
         evidence,
         documents.get("ci").map(Vec::as_slice),
@@ -609,6 +681,7 @@ fn inspect(
             .values()
             .all(|provider: &ProviderCheck| provider.error.is_none())
         && traffic_primary.verified
+        && isolation_primary.verified
         && ci_primary.verified
         && quality_primary.verified;
     InspectionOutput {
@@ -622,6 +695,7 @@ fn inspect(
         approval,
         unsigned_request: None,
         traffic_primary,
+        isolation_primary,
         ci_primary,
         quality_primary,
         full_run_allowed: false,
@@ -1319,11 +1393,17 @@ mod tests {
             peer_binaries: BTreeMap::new(),
             partner_pins: BTreeMap::new(),
             traffic_probe: None,
+            isolation_probe: None,
         };
         let first = inspect(&evidence, &evidence, &anchors, None);
         let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
         assert_eq!(blocked.documents.verified_summaries, 0);
         assert_eq!(blocked.documents.sources.len(), 10);
+        assert!(!blocked.isolation_primary.verified);
+        assert_eq!(
+            blocked.isolation_primary.reason,
+            "independent isolation anchors missing"
+        );
         assert!(!blocked.full_run_allowed && blocked.unsigned_request.is_none());
         assert!(!home.path().join("INDEX.json").exists());
 

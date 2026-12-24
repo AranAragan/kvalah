@@ -95,7 +95,7 @@ pub fn verify_pinned_fragment_read(
 }
 
 /// Obtain these anchors independently of the four records being reviewed.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiverAnchor {
     pub role: Role,

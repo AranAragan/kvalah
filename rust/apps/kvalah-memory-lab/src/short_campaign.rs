@@ -402,7 +402,7 @@ impl ScoredRows {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CudaReceiptAnchor {
     pub receipt_sha256: String,

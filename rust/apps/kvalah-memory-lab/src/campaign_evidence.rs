@@ -55,6 +55,8 @@ pub struct Anchors {
     pub partner_pins: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_probe: Option<crate::traffic_evidence::ProbeAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_probe: Option<crate::isolation_chain::IsolationAnchor>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -590,6 +592,7 @@ mod tests {
                 .map(|name| (name.into(), "8".repeat(64)))
                 .collect(),
             traffic_probe: None,
+            isolation_probe: None,
             partner_pins: PEERS
                 .into_iter()
                 .zip(['a', 'b', 'c'])

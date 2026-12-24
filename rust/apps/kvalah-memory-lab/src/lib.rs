@@ -15,6 +15,7 @@ pub mod ci_topology;
 pub mod cuda_evidence;
 mod fragment;
 mod identity;
+pub mod isolation_chain;
 pub mod native_parity;
 pub mod offload_accounting;
 pub mod offload_routing;

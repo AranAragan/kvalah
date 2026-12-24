@@ -5,6 +5,7 @@ use kvalah_memory_lab::campaign_evidence::{self, Anchors, Scope, Status};
 use kvalah_memory_lab::campaign_readiness::{
     self, Device, EvidenceApproval, Grant, LocalObservation,
 };
+use kvalah_memory_lab::isolation_chain::IsolationAnchor;
 use kvalah_memory_lab::traffic_evidence::ProbeAnchor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,7 @@ struct BuildEvidence {
     android_apk: String,
     android_native: String,
     traffic_probe: Option<ProbeAnchor>,
+    isolation_probe: Option<IsolationAnchor>,
 }
 
 struct Approved {
@@ -285,6 +287,7 @@ fn approved(
             // The registered verifier signed the index binding these build
             // bytes. The offline review receives its anchors independently.
             traffic_probe: build.traffic_probe.take(),
+            isolation_probe: build.isolation_probe.take(),
         };
         let inspection = campaign_evidence::inspect(&anchors, &documents);
         let reasons = inspection
@@ -299,7 +302,7 @@ fn approved(
                 reasons.join(", ")
             )));
         }
-        require_primary_traffic(&evidence, authority, &documents, &raw_transcripts, &anchors)?;
+        require_primary_fragments(&evidence, authority, &documents, &raw_transcripts, &anchors)?;
         memory_evidence::primary_ci(
             &evidence,
             documents.get("ci").map(Vec::as_slice),
@@ -315,7 +318,7 @@ fn approved(
     Ok(Approved { approval, build })
 }
 
-fn require_primary_traffic(
+fn require_primary_fragments(
     evidence: &Directory,
     authority: &Directory,
     documents: &BTreeMap<String, Vec<u8>>,
@@ -340,8 +343,9 @@ fn require_primary_traffic(
         })
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     memory_evidence::primary_traffic(documents, &transcripts, anchors, authority)
-        .map(|_| ())
-        .map_err(|error| io::Error::other(format!("campaign traffic application: {error}")))
+        .map_err(|error| io::Error::other(format!("campaign traffic application: {error}")))?;
+    memory_evidence::primary_isolation(evidence, documents, &transcripts, anchors)
+        .map_err(|error| io::Error::other(format!("campaign isolation: {error}")))
 }
 
 pub(in super::super) fn require_static(
@@ -560,11 +564,12 @@ mod tests {
             peer_binaries: BTreeMap::new(),
             partner_pins: BTreeMap::new(),
             traffic_probe: None,
+            isolation_probe: None,
         };
         let documents = BTreeMap::from([("traffic".into(), br#"{"rows_scored":3}"#.to_vec())]);
         let raw = BTreeMap::new();
-        let missing =
-            require_primary_traffic(&evidence, &evidence, &documents, &raw, &anchors).unwrap_err();
+        let missing = require_primary_fragments(&evidence, &evidence, &documents, &raw, &anchors)
+            .unwrap_err();
         assert!(missing.to_string().contains("primary traffic anchors"));
         anchors.traffic_probe = Some(ProbeAnchor {
             generation: "1".into(),
@@ -577,7 +582,8 @@ mod tests {
             frame_key: "6".repeat(64),
         });
         let missing_source =
-            require_primary_traffic(&evidence, &evidence, &documents, &raw, &anchors).unwrap_err();
+            require_primary_fragments(&evidence, &evidence, &documents, &raw, &anchors)
+                .unwrap_err();
         assert!(
             missing_source
                 .to_string()

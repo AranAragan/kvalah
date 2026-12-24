@@ -6,11 +6,12 @@ use crate::{
     verify_page_proof,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io;
 
 pub const BROKER_MEMORY_LIMIT_BYTES: usize = 256 << 20;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerAnchor {
     pub generation: String,
@@ -79,6 +80,8 @@ pub struct VerifiedBroker {
     pub first_store_read: StoreReadObservation,
     pub exit_observed_ns: u64,
     pub job_empty_observed_ns: u64,
+    #[serde(skip)]
+    pub(crate) proof: Value,
 }
 
 fn require(valid: bool, reason: &'static str) -> io::Result<()> {
@@ -197,6 +200,7 @@ pub fn verify(
         first_store_read,
         exit_observed_ns: terminal.exit_observed_ns,
         job_empty_observed_ns: terminal.job_empty_observed_ns,
+        proof,
     })
 }
 
