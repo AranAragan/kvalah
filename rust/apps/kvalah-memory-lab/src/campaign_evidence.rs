@@ -333,7 +333,7 @@ fn quota(value: &Value) -> Check {
         };
         let valid = match event {
             "forward-roll" => {
-                count(&row["open_before"]).is_some()
+                count(&row["open_before"]).is_some_and(|open| open > 0 && open <= before.min(after))
                     && row["open_before"] == row["open_after"]
                     && count(&row["day_after"])
                         .zip(count(&row["day_before"]))
@@ -558,6 +558,30 @@ mod tests {
                 .map(|(name, value)| (name.into(), value.to_string().repeat(64)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn quota_rollover_requires_a_real_open_reservation() {
+        let valid = json!({
+            "samples":[
+                {"event":"forward-roll","before":120,"after":60,"bound":200,
+                 "open_before":60,"open_after":60,"day_before":7,"day_after":8},
+                {"event":"backward-day","before":60,"after":60,"bound":200,"denied_bytes":0},
+                {"event":"restart","before":60,"after":60,"bound":200},
+                {"event":"lot-rejected","before":60,"after":60,"bound":200,"denied_bytes":0},
+                {"event":"duplicate-receipt","before":60,"after":60,"bound":200},
+            ]
+        });
+        assert!(quota(&valid).is_ok());
+        let mut empty_hold = valid.clone();
+        empty_hold["samples"][0]["open_before"] = json!(0);
+        empty_hold["samples"][0]["open_after"] = json!(0);
+        let mut smaller_than_hold = valid;
+        smaller_than_hold["samples"][0]["after"] = json!(59);
+        assert!(
+            quota(&empty_hold).is_err() && quota(&smaller_than_hold).is_err(),
+            "the forward-roll witness must carry a real reservation charged to both days"
+        );
     }
 
     #[test]
