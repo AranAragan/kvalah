@@ -1,5 +1,5 @@
 //! Original Stop acknowledgement records from the protected Desktop command.
-use crate::{campaign_evidence::STOP_PHASES, hash, hex, parse_id};
+use crate::{campaign_evidence::STOP_PHASES, hash, hex, parse_id, short_pages::Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, io};
@@ -14,6 +14,18 @@ pub struct AckAnchor {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver: Option<ReceiverAnchor>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverAnchor {
+    pub provider: Role,
+    pub run: String,
+    pub pid: u32,
+    pub request_sha256: String,
+    pub supervisor_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -246,6 +258,7 @@ mod tests {
                 consent,
                 sha256: hex(&hash(&bytes)),
                 clock_sha256: None,
+                receiver: None,
             });
             receipts.insert(format!("mt01-stop-ack-{generation}.json"), bytes);
             attempts

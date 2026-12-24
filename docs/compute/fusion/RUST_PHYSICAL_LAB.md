@@ -481,6 +481,10 @@ The anchored diagnostic stream preserves the first typed native failure and
 other failure observations, each with its original line digest. Foreign or
 out-of-order records count as conflicts. A receipt cannot close a capture
 whose primary diagnostics contain a terminal failure or conflicting record.
+The first protected G response logs the initial read, the byte count on
+interruption, and any completed body. The receiver supervisor checks the
+event order and its QPC bounds. These counts measure application bytes.
+TLS traffic remains in the transport ledger.
 
 Native capture anchors may include `owner_stages` with
 `terminal_sha256`, `quiescent_sha256`, `settled_sha256` and
@@ -592,6 +596,13 @@ kvalah-desktop <profile> --memory-stop <generation>
 Stop intake reads the original `mt01-stop-ack-<generation>.json` for each
 registered phase from `stop-acks`. The build and independently supplied
 anchors bind the file digests to the generation, configuration and consent.
+For `before-first-byte` and `partial-frame`, preserve the native launch
+request, supervisor record and its streams under `stop-captures/<generation>`.
+The corresponding ACK anchor also identifies the provider, receiver run, PID
+and externally checked digests of the launch request and supervisor record.
+The Stop ingress on the same MSI QPC clock must follow the measured trigger
+and precede the actual response interruption. The milliseconds in the Stop
+row come from the supervisor's original trigger record.
 The MSI campaign phone token uses signature domain
 `KVALAH/MT013/mobile-start/2` and carries the remaining freshness of all
 four observations. The earliest five-second freshness bound or earlier

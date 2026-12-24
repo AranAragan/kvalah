@@ -48,6 +48,7 @@ pub mod ui_evidence;
 pub mod ui_qualification;
 #[cfg(windows)]
 pub use fragment::FragmentReceiver;
+pub use fragment::ResponsePhase;
 use identity::Identity;
 use kvalah_transport::duplex::{Pair, WireQuota, poll_io};
 pub use receiver_evidence::{FragmentRead, verify_fragment_read};
@@ -460,31 +461,46 @@ mod client_stop_tests {
     }
 
     #[test]
-    fn response_progress_records_a_real_first_read_without_filling_missing_bytes() {
-        let raw = b"headbody";
-        let mut delivered = None;
-        let mut partial = Cursor::new(&raw[..5]);
-        let error = receive_started::<8>(&mut partial, |n| {
-            delivered = Some(n);
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(delivered, Some(5));
-        let mut complete = Cursor::new(raw);
-        let actual = receive_started::<8>(&mut complete, |n| {
-            assert_eq!(n, 8);
+    fn response_progress_records_actual_boundaries_without_filling_missing_bytes() {
+        let mut progress_log = Vec::new();
+        let mut split = Cursor::new([1, 2]).chain(Cursor::new([3, 4]));
+        let actual = receive_observed::<4>(&mut split, |progress| {
+            progress_log.push(progress);
             Ok(())
         })
         .unwrap();
-        assert_eq!(&actual, raw);
-        let mut empty = Cursor::new(b"");
+        assert_eq!(actual, [1, 2, 3, 4]);
         assert_eq!(
-            receive_started::<8>(&mut empty, |_| panic!("no response was read"))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::UnexpectedEof
+            progress_log,
+            [ReceiveProgress::First(2), ReceiveProgress::Complete(4)]
         );
+
+        for (input, expected) in [
+            (b"".as_slice(), vec![ReceiveProgress::Interrupted(0)]),
+            (
+                b"12".as_slice(),
+                vec![ReceiveProgress::First(2), ReceiveProgress::Interrupted(2)],
+            ),
+        ] {
+            progress_log.clear();
+            let error = receive_observed::<4>(&mut Cursor::new(input), |progress| {
+                progress_log.push(progress);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(progress_log, expected);
+        }
+    }
+
+    #[test]
+    fn response_progress_preserves_the_original_read_failure() {
+        let error = receive_observed::<2>(&mut Cursor::new(b""), |progress| {
+            assert_eq!(progress, ReceiveProgress::Interrupted(0));
+            Err(io::ErrorKind::BrokenPipe.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -521,22 +537,68 @@ impl FragmentObservation<'_> {
     }
 }
 
-fn receive_started<const N: usize>(
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveProgress {
+    First(usize),
+    Complete(usize),
+    Interrupted(usize),
+}
+
+fn receive_observed<const N: usize>(
     reader: &mut impl Read,
-    observed: impl FnOnce(usize) -> io::Result<()>,
+    mut observe: impl FnMut(ReceiveProgress) -> io::Result<()>,
 ) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
-    let received = loop {
-        match reader.read(&mut bytes) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(received) => break received,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    };
-    observed(received)?;
-    reader.read_exact(&mut bytes[received..])?;
+    let mut received = 0;
+    while received < N {
+        let error = match reader.read(&mut bytes[received..]) {
+            Ok(0) => io::ErrorKind::UnexpectedEof.into(),
+            Ok(count) => {
+                let first = received == 0;
+                received += count;
+                if first {
+                    observe(ReceiveProgress::First(received))?;
+                }
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => error,
+        };
+        // Preserve the transport error even if diagnostic output has closed.
+        let _ = observe(ReceiveProgress::Interrupted(received));
+        return Err(error);
+    }
+    observe(ReceiveProgress::Complete(received))?;
     Ok(bytes)
+}
+
+fn observed_header(
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    observer: &FragmentObservation<'_>,
+) -> io::Result<[u8; 2]> {
+    receive_observed(reader, |progress| match progress {
+        ReceiveProgress::First(bytes) => observer.record(output, "reply_head_read", bytes),
+        ReceiveProgress::Interrupted(bytes) => {
+            observer.record(output, "reply_head_interrupted", bytes)
+        }
+        ReceiveProgress::Complete(_) => Ok(()),
+    })
+}
+
+fn observed_body(
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    observer: &FragmentObservation<'_>,
+) -> io::Result<[u8; LEN]> {
+    receive_observed(reader, |progress| {
+        let (phase, bytes) = match progress {
+            ReceiveProgress::First(bytes) => ("first_body_read", bytes),
+            ReceiveProgress::Interrupted(bytes) => ("reply_body_interrupted", bytes),
+            ReceiveProgress::Complete(bytes) => ("reply_frame_complete", bytes),
+        };
+        observer.record(output, phase, bytes)
+    })
 }
 
 fn client(
@@ -603,10 +665,7 @@ fn client(
         for (seq, q, id) in commands {
             let observation = observation.filter(|_| seq == 0);
             let [status, sig_len] = if let Some(observed) = observation {
-                receive_started(&mut link, |bytes| {
-                    observed.record(output, "reply_head_read", bytes)
-                })
-                .map_err(peer_io)?
+                observed_header(&mut link, output, observed).map_err(peer_io)?
             } else {
                 receive(&mut link).map_err(peer_io)?
             };
@@ -629,10 +688,7 @@ fn client(
                     return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
                 }
                 let b = if let Some(observed) = observation {
-                    receive_started(&mut link, |bytes| {
-                        observed.record(output, "first_body_read", bytes)
-                    })
-                    .map_err(peer_io)?
+                    observed_body(&mut link, output, observed).map_err(peer_io)?
                 } else {
                     receive::<LEN>(&mut link).map_err(peer_io)?
                 };

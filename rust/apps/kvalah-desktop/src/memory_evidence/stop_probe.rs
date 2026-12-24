@@ -1,6 +1,13 @@
 //! Offline replay of the historical receiver-readiness cancellation.
-use super::{FRAGMENT_RESPONSE_OBSERVATION, read_member, string_map};
-use kvalah_memory_lab::{campaign_evidence, stop_evidence};
+use super::{
+    CaptureAnchors, FRAGMENT_RESPONSE_OBSERVATION, inspect_capture, load_capture_request,
+    read_member, string_map,
+};
+use kvalah_memory_lab::{
+    campaign_evidence,
+    short_pages::{PROTOCOL, Selection},
+    stop_evidence,
+};
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
 use serde::Deserialize;
@@ -64,13 +71,91 @@ pub(crate) fn primary_acknowledgements(
     let primary = evidence
         .child("stop-acks", false)
         .map_err(io::Error::other)?;
-    stop_evidence::verify(&document, expected, |file| {
+    let reviewed = stop_evidence::verify(&document, expected, |file| {
         primary
             .read(file, 8192)
             .map_err(io::Error::other)?
             .ok_or_else(|| invalid(format!("missing primary Stop acknowledgement {file}")))
     })?;
+    for phase in ["before-first-byte", "partial-frame"] {
+        let anchor = expected
+            .iter()
+            .find(|anchor| anchor.phase == phase)
+            .ok_or_else(|| invalid(format!("missing original Stop evidence for {phase}")))?;
+        let ack = reviewed
+            .iter()
+            .find(|ack| ack.phase == phase)
+            .ok_or_else(|| invalid(format!("missing verified Stop ACK for {phase}")))?;
+        let attempt = document["attempts"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|attempt| attempt["phase"] == phase))
+            .ok_or_else(|| invalid(format!("missing Stop row for {phase}")))?;
+        let capture = evidence
+            .child("stop-captures", false)
+            .and_then(|captures| captures.child(&ack.generation, false))
+            .map_err(|error| invalid(format!("missing native capture for {phase}: {error}")))?;
+        let triggered = wire_phase_ms(&capture, anchors, anchor, ack)?;
+        if attempt["phase_ms"] != triggered {
+            return Err(invalid(format!(
+                "Stop trigger time disagrees with the receiver for {phase}"
+            )));
+        }
+    }
     Ok(())
+}
+
+fn wire_phase_ms(
+    directory: &Directory,
+    scope: &campaign_evidence::Anchors,
+    anchor: &stop_evidence::AckAnchor,
+    ack: &stop_evidence::ReviewedAck,
+) -> io::Result<u64> {
+    let expected = anchor.receiver.as_ref().ok_or_else(|| {
+        invalid(format!(
+            "independent Stop receiver anchors missing for {}",
+            ack.phase
+        ))
+    })?;
+    let anchors = CaptureAnchors {
+        request_sha256: expected.request_sha256.clone(),
+        supervisor_sha256: Some(expected.supervisor_sha256.clone()),
+        accepted_sha256: None,
+        phone_launch: None,
+        owner_stages: None,
+        transfer_admission_sha256: None,
+    };
+    let request = load_capture_request(directory, &anchors.request_sha256)?;
+    let binding = &request["binding"];
+    let selection: Selection = serde_json::from_value(binding["selection"].clone())?;
+    let role = expected.provider.name();
+    let peer = scope
+        .partner_pins
+        .get(role)
+        .ok_or_else(|| invalid("Stop receiver is not a bound provider"))?;
+    require(
+        !selection.is_campaign()
+            && binding["generation"] == ack.generation
+            && binding["config"] == anchor.config
+            && binding["consent"] == anchor.consent
+            && binding["desktop"] == scope.scope.desktop
+            && binding["protocol"] == PROTOCOL
+            && binding["input"] == selection.input()
+            && binding["peers"][role] == *peer,
+        "wire Stop capture differs from the candidate, route or original grant",
+    )?;
+    let captured = inspect_capture(directory, &anchors, None)?;
+    require(
+        captured.local_job_empty == Some(true)
+            && captured.supervisor_success == Some(false)
+            && captured.protected_cuda_spawn_observed == Some(false)
+            && !captured.fragment_responses_incomplete,
+        "wire Stop needs a complete failed capture before CUDA launch",
+    )?;
+    captured
+        .fragment_responses
+        .get(&expected.run)
+        .ok_or_else(|| invalid("wire Stop receiver run missing in native diagnostics"))?
+        .stop_phase_ms(expected, ack)
 }
 
 #[derive(Deserialize)]
@@ -429,6 +514,120 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\r\n")
+    }
+
+    #[test]
+    fn wire_stop_replays_both_measured_phases_and_rejects_relabelled_captures() -> io::Result<()> {
+        use kvalah_memory_lab::short_pages::Role;
+
+        let temp = tempfile::tempdir()?;
+        let directory = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let desktop = "c".repeat(64);
+        let peer = "e".repeat(64);
+        let scope: campaign_evidence::Anchors = serde_json::from_value(json!({
+            "commit":"a".repeat(40),"tree":"b".repeat(40),"desktop":desktop,"helper":"d".repeat(64),
+            "protocol":kvalah_memory_lab::campaign_readiness::PROTOCOL_DOCUMENT,
+            "apk":"1".repeat(64),"androidNative":"2".repeat(64),"cargoLock":"3".repeat(64),
+            "peerBinaries":{},"partnerPins":{"rog":peer},
+        }))?;
+        let selection = Selection::ScoreShort;
+        let config = "4".repeat(64);
+        let consent = "5".repeat(64);
+        let write = |name: &str, raw: &[u8]| directory.replace(name, raw).map_err(io::Error::other);
+        let request = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested",
+            "binding":{"generation":"17","config":config,"consent":consent,"desktop":desktop,
+                       "protocol":PROTOCOL,"selection":selection,"input":selection.input(),
+                       "peers":{"rog":peer}},
+        }))?;
+        write("LAUNCH-REQUEST.json", &request)?;
+        write("NATIVE-FRAMES.ndjson", b"")?;
+        let mut anchor = stop_evidence::AckAnchor {
+            phase: "before-first-byte".into(),
+            generation: "17".into(),
+            config,
+            consent,
+            sha256: "6".repeat(64),
+            clock_sha256: Some("7".repeat(64)),
+            receiver: None,
+        };
+        let mut ack = stop_evidence::ReviewedAck {
+            phase: anchor.phase.clone(),
+            generation: anchor.generation.clone(),
+            sha256: anchor.sha256.clone(),
+            ingress_ms: 105,
+            ack_ms: 106,
+            clock: Some(stop_evidence::AckClock {
+                schema: 1,
+                clock: stop_evidence::ACK_CLOCK.into(),
+                generation: anchor.generation.clone(),
+                config: anchor.config.clone(),
+                consent: anchor.consent.clone(),
+                ack_sha256: anchor.sha256.clone(),
+                ingress_qpc_ns: "500".into(),
+                persisted_qpc_ns: "520".into(),
+            }),
+        };
+        let mark = |event, bytes, at, boot| {
+            json!({
+                "event":FRAGMENT_RESPONSE_OBSERVATION,"generation":"17","provider":"rog",
+                "run":"receive-17","supervisor_received_qpc_ns":at + 5,"boot_ms":boot,
+                "observation":{"run":"receive-17","generation":"17","pid":27,"sequence":0,
+                    "fragment_response_progress":event,"application_bytes":bytes,"qpc_ns":at},
+            })
+        };
+        let seal = |marks: &[Value], success| -> io::Result<stop_evidence::ReceiverAnchor> {
+            let diagnostic = format!("{}\n", log(marks));
+            write("NATIVE-DIAGNOSTICS.log", diagnostic.as_bytes())?;
+            let supervisor = serde_json::to_vec(&json!({
+                "event":"protected_supervisor_observation","generation":"17",
+                "observation":{"success":success,"job_empty":true,
+                    "signed_frames":{"bytes":0,"sha256":sha256(b"").to_string()},
+                    "diagnostics":{"bytes":diagnostic.len(),"sha256":sha256(diagnostic.as_bytes()).to_string()},
+                },
+            }))?;
+            write("SUPERVISOR.json", &supervisor)?;
+            Ok(stop_evidence::ReceiverAnchor {
+                provider: Role::Rog,
+                run: "receive-17".into(),
+                pid: 27,
+                request_sha256: sha256(&request).to_string(),
+                supervisor_sha256: sha256(&supervisor).to_string(),
+            })
+        };
+        let flushed = mark("authenticated_request_flushed", 0, 150_u64, 101);
+        let early = [flushed.clone(), mark("reply_head_interrupted", 0, 550, 107)];
+        anchor.receiver = Some(seal(&early, false)?);
+        assert_eq!(wire_phase_ms(&directory, &scope, &anchor, &ack)?, 101);
+
+        let partial = [
+            flushed,
+            mark("reply_head_read", 2, 250, 102),
+            mark("first_body_read", 384, 350, 103),
+            mark("reply_body_interrupted", 512, 550, 107),
+        ];
+        anchor.phase = "partial-frame".into();
+        ack.phase.clone_from(&anchor.phase);
+        anchor.receiver = Some(seal(&partial, false)?);
+        assert_eq!(wire_phase_ms(&directory, &scope, &anchor, &ack)?, 103);
+        anchor.receiver.as_mut().unwrap().pid += 1;
+        assert!(wire_phase_ms(&directory, &scope, &anchor, &ack).is_err());
+
+        for (last, success) in [
+            (mark("reply_frame_complete", 3072, 550, 107), false),
+            (mark("reply_body_interrupted", 512, 450, 104), false),
+            (mark("reply_body_interrupted", 256, 550, 107), false),
+            (mark("reply_body_interrupted", 512, 550, 107), true),
+        ] {
+            let mut changed = partial.clone();
+            changed[3] = last;
+            anchor.receiver = Some(seal(&changed, success)?);
+            assert!(wire_phase_ms(&directory, &scope, &anchor, &ack).is_err());
+        }
+        anchor.receiver = Some(seal(&partial, false)?);
+        write("NATIVE-DIAGNOSTICS.log", b"")?;
+        assert!(wire_phase_ms(&directory, &scope, &anchor, &ack).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Locally authorized read-only transfers on the existing MT01 wire protocol.
-use super::{Hash, check, hash, hex, parse_id};
+use super::{Hash, LEN, check, hash, hex, parse_id};
 use crate::{
     campaign::{self, Cache},
     short_pages::Role,
@@ -7,6 +7,86 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Successive observations of the first protected G response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponsePhase {
+    AwaitingHead,
+    Head(u64),
+    Body(u64),
+    Finished,
+}
+
+impl ResponsePhase {
+    pub fn advance(previous: Option<Self>, event: &str, bytes: u64) -> std::io::Result<Self> {
+        use ResponsePhase::{AwaitingHead, Body, Finished, Head};
+        let body_bytes = LEN as u64;
+        match (previous, event) {
+            (None, "authenticated_request_flushed") if bytes == 0 => Ok(AwaitingHead),
+            (Some(AwaitingHead), "reply_head_read") if (1..=2).contains(&bytes) => Ok(Head(bytes)),
+            (Some(AwaitingHead), "reply_head_interrupted") if bytes == 0 => Ok(Finished),
+            (Some(Head(first)), "reply_head_interrupted") if (first..2).contains(&bytes) => {
+                Ok(Finished)
+            }
+            (Some(Head(_)), "first_body_read") if (1..=body_bytes).contains(&bytes) => {
+                Ok(Body(bytes))
+            }
+            (Some(Head(_)), "reply_body_interrupted") if bytes == 0 => Ok(Finished),
+            (Some(Body(first)), "reply_body_interrupted")
+                if (first..body_bytes).contains(&bytes) =>
+            {
+                Ok(Finished)
+            }
+            (Some(Body(_)), "reply_frame_complete") if bytes == body_bytes => Ok(Finished),
+            _ => Err(std::io::Error::other(
+                "unexpected fragment response phase or byte boundary",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn response_phase_distinguishes_zero_partial_and_complete_reads() -> std::io::Result<()> {
+    use ResponsePhase::{AwaitingHead, Body, Finished, Head};
+    assert_eq!(
+        ResponsePhase::advance(None, "authenticated_request_flushed", 0)?,
+        AwaitingHead
+    );
+    assert_eq!(
+        ResponsePhase::advance(Some(AwaitingHead), "reply_head_interrupted", 0)?,
+        Finished
+    );
+    assert_eq!(
+        ResponsePhase::advance(Some(AwaitingHead), "reply_head_read", 1)?,
+        Head(1)
+    );
+    assert_eq!(
+        ResponsePhase::advance(Some(Head(1)), "reply_head_interrupted", 1)?,
+        Finished
+    );
+    assert!(ResponsePhase::advance(Some(Head(2)), "reply_head_interrupted", 2).is_err());
+    assert_eq!(
+        ResponsePhase::advance(Some(Head(2)), "first_body_read", 512)?,
+        Body(512)
+    );
+    assert_eq!(
+        ResponsePhase::advance(Some(Body(512)), "reply_body_interrupted", 768)?,
+        Finished
+    );
+    assert!(ResponsePhase::advance(Some(Body(512)), "reply_body_interrupted", 511).is_err());
+    assert!(
+        ResponsePhase::advance(Some(Body(LEN as u64)), "reply_body_interrupted", LEN as u64)
+            .is_err()
+    );
+    assert!(ResponsePhase::advance(Some(Head(2)), "reply_frame_complete", LEN as u64).is_err());
+    assert_eq!(
+        ResponsePhase::advance(Some(Body(512)), "reply_frame_complete", LEN as u64)?,
+        Finished
+    );
+    assert!(ResponsePhase::advance(Some(Finished), "first_body_read", 512).is_err());
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]

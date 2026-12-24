@@ -7,9 +7,10 @@ use crate::ownership::{
     lab_traffic,
 };
 use kvalah_memory_lab::{
-    FragmentRead, FragmentReceiver, ReadGrant,
+    FragmentRead, FragmentReceiver, ReadGrant, ResponsePhase,
     attempt_evidence::{FailureCode, Phase},
     receiver_evidence::RECEIVER_MEMORY_LIMIT_BYTES,
+    short_pages::Role,
 };
 use kvalah_platform::{OwnedProcess, appcontainer};
 use kvalah_protocol::hash::sha256_reader;
@@ -440,6 +441,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             scope: SCOPE,
             config: &pin,
             generation: &session.generation.to_string(),
+            provider: plan.fragment.planned_role(),
             cpu,
             deadline,
         },
@@ -475,7 +477,7 @@ struct Events {
     witness: Option<FragmentRead>,
     response_progress: Option<u64>,
     response_qpc: Option<u64>,
-    response_observations: usize,
+    response_phase: Option<ResponsePhase>,
     transcript: Vec<Value>,
 }
 
@@ -487,6 +489,7 @@ impl Events {
         start: Start,
         plan: &Plan,
         generation: &str,
+        provider: Option<Role>,
     ) -> io::Result<()> {
         if value.get("fragment_response_progress").is_some() {
             let launch = self.launcher.as_ref().ok_or_else(invalid)?;
@@ -497,7 +500,7 @@ impl Events {
             let received_qpc = appcontainer::monotonic_ns()?;
             let qpc = value["qpc_ns"].as_u64();
             require(
-                self.response_observations == 0 || self.response_qpc.is_some() == qpc.is_some(),
+                self.response_phase.is_none() || self.response_qpc.is_some() == qpc.is_some(),
                 "fragment receiver mixed response clock formats",
             )?;
             if !value["qpc_ns"].is_null() || self.response_qpc.is_some() {
@@ -510,15 +513,15 @@ impl Events {
                     "fragment response QPC differs from the supervised receiver lifetime",
                 )?;
             }
-            let (phase, allowed) = match self.response_observations {
-                0 => ("authenticated_request_flushed", 0..=0),
-                1 => ("reply_head_read", 1..=2),
-                2 => ("first_body_read", 1..=3072),
-                _ => return Err(io::Error::other("unexpected fragment response phase")),
-            };
+            let phase = ResponsePhase::advance(
+                self.response_phase,
+                value["fragment_response_progress"]
+                    .as_str()
+                    .unwrap_or_default(),
+                bytes,
+            )?;
             require(
-                value["fragment_response_progress"] == phase
-                    && value["pid"] == launch["pid"]
+                value["pid"] == launch["pid"]
                     && value["pid"] == ready["pid"]
                     && value["run"] == run
                     && ready["run"] == run
@@ -526,18 +529,17 @@ impl Events {
                     && value["sequence"] == 0
                     && self
                         .response_progress
-                        .is_none_or(|previous| previous <= observed)
-                    && allowed.contains(&bytes),
+                        .is_none_or(|previous| previous <= observed),
                 "fragment response phase differs from the supervised read",
             )?;
-            self.response_observations += 1;
+            self.response_phase = Some(phase);
             self.response_progress = Some(observed);
             self.response_qpc = qpc;
             eprintln!(
                 "{}",
                 json!({
                     "event":crate::memory_evidence::FRAGMENT_RESPONSE_OBSERVATION,
-                    "provider":plan.fragment.planned_role(),
+                    "provider":provider,
                     "generation":generation,"run":run,"observation":value,
                     "boot_ms":kvalah_platform::kernel_uptime_ms(),
                     "supervisor_received_qpc_ns":received_qpc,
@@ -748,6 +750,7 @@ pub(super) struct Ticket<'a> {
     pub scope: &'a str,
     pub config: &'a str,
     pub generation: &'a str,
+    pub provider: Option<Role>,
     pub cpu: u8,
     pub deadline: Instant,
 }
@@ -766,9 +769,16 @@ pub(super) fn supervise(
         scope,
         config: config_pin,
         generation,
+        provider,
         cpu,
         deadline,
     } = ticket;
+    require(
+        plan.fragment
+            .planned_role()
+            .is_none_or(|expected| provider == Some(expected)),
+        "fragment receiver provider differs from the bound route",
+    )?;
     let request = FragmentReceiver {
         target: plan.endpoint,
         peer: plan.peer.clone(),
@@ -851,7 +861,7 @@ pub(super) fn supervise(
     let mut sequence = 0_u64;
     let mut note_failure = |phase: Phase, code: FailureCode, error: &io::Error| {
         // These observations contain no addresses or fragment material.
-        if let Some(role) = plan.fragment.planned_role() {
+        if let Some(role) = provider {
             eprintln!(
                 "{}",
                 json!({
@@ -888,7 +898,7 @@ pub(super) fn supervise(
                 break;
             }
             if let Ok(value) = events.recv_timeout(Duration::from_millis(40)) {
-                facts.record(value?, leaf, start, plan, generation)?;
+                facts.record(value?, leaf, start, plan, generation, provider)?;
             }
             if bridged.is_none() && facts.isolated(plan, pid, leaf, generation)? {
                 start.event(&json!({"fragment_ready_to_connect":true, "run":plan.fragment.run()}));
@@ -961,7 +971,7 @@ pub(super) fn supervise(
         .map_err(|_| io::Error::other("fragment diagnostics thread panicked"))?;
     let terminal = (|| {
         for row in events.try_iter() {
-            facts.record(row?, leaf, start, plan, generation)?;
+            facts.record(row?, leaf, start, plan, generation, provider)?;
         }
         result?;
         relay?;

@@ -1,6 +1,7 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
 pub(crate) mod capture_admission;
+mod capture_fragment;
 mod capture_owner;
 pub(crate) mod compatibility;
 pub(crate) mod hosted_ci;
@@ -1021,8 +1022,9 @@ fn inspect(
     {
         Ok(()) => Verification {
             verified: true,
-            reason: "five original Stop ACKs and their persisted QPC records match their scope"
-                .into(),
+            reason:
+                "five original Stop ACKs and two measured response interruptions match their scope"
+                    .into(),
         },
         Err(error) => Verification {
             verified: false,
@@ -1533,6 +1535,8 @@ struct CaptureInspection {
     generation: String,
     request_sha256: String,
     supervisor_verified: bool,
+    #[serde(skip)]
+    supervisor_success: Option<bool>,
     local_job_empty: Option<bool>,
     protected_work_started: Option<bool>,
     full_run_started: Option<bool>,
@@ -1546,27 +1550,10 @@ struct CaptureInspection {
     native_diagnostics: Option<NativeDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_admission: Option<capture_admission::Observation>,
-}
-
-fn authenticated_fragment_dispatch(event: &serde_json::Value, generation: &str) -> bool {
-    let received = &event["observation"];
-    received["fragment_response_progress"] == "authenticated_request_flushed"
-        && received["generation"] == generation
-        && event["provider"]
-            .as_str()
-            .is_some_and(|provider| PEERS.contains(&provider))
-        && event["run"]
-            .as_str()
-            .is_some_and(|run| !run.is_empty() && received["run"] == run)
-        && received["pid"]
-            .as_u64()
-            .is_some_and(|pid| (1..=u64::from(u32::MAX)).contains(&pid))
-        && received["sequence"] == 0
-        && received["application_bytes"] == 0
-        && received["qpc_ns"]
-            .as_u64()
-            .zip(event["supervisor_received_qpc_ns"].as_u64())
-            .is_some_and(|(flushed, witnessed)| flushed > 0 && flushed <= witnessed)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fragment_responses: BTreeMap<String, capture_fragment::Trace>,
+    #[serde(skip)]
+    fragment_responses_incomplete: bool,
 }
 
 impl CaptureInspection {
@@ -1575,13 +1562,15 @@ impl CaptureInspection {
         let mut io_observed = self.protected_work_started == Some(true);
         let mut spawn = self.protected_cuda_spawn_observed == Some(true);
         let mut incomplete = !complete;
+        let mut response_incomplete =
+            !complete || (!diagnostics.is_empty() && !diagnostics.ends_with(b"\n"));
         for line in diagnostics
             .split(|&byte| byte == b'\n')
-            .map(<[u8]>::trim_ascii_start)
-            .filter(|line| line.starts_with(b"{"))
+            .filter(|line| line.trim_ascii_start().starts_with(b"{"))
         {
             let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
                 incomplete = true;
+                response_incomplete = true;
                 continue;
             };
             if event["generation"] != self.generation {
@@ -1589,9 +1578,18 @@ impl CaptureInspection {
             }
             let run = event["run"].as_str().filter(|run| !run.is_empty());
             if event["event"] == FRAGMENT_RESPONSE_OBSERVATION {
-                let authenticated = authenticated_fragment_dispatch(&event, &self.generation);
-                io_observed |= authenticated;
-                incomplete |= !authenticated;
+                match capture_fragment::record(
+                    &mut self.fragment_responses,
+                    &event,
+                    &self.generation,
+                    line,
+                ) {
+                    Ok(flushed) => io_observed |= flushed,
+                    Err(_) => {
+                        incomplete = true;
+                        response_incomplete = true;
+                    }
+                }
             } else if event["fragment_tcp_attempt"] == 1 {
                 incomplete |= run.is_none_or(|run| !pending.insert(run.to_owned()));
             } else if event["fragment_tcp_connected"].is_boolean()
@@ -1624,6 +1622,7 @@ impl CaptureInspection {
         self.full_run_started = self
             .protected_work_started
             .map(|started| campaign && started);
+        self.fragment_responses_incomplete = response_incomplete;
     }
 }
 
@@ -1753,6 +1752,7 @@ fn inspect_capture(
         generation: generation.into(),
         request_sha256: anchors.request_sha256.clone(),
         supervisor_verified: false,
+        supervisor_success: None,
         local_job_empty: owner_drained.then_some(true),
         protected_work_started: None,
         full_run_started: None,
@@ -1762,6 +1762,8 @@ fn inspect_capture(
         owner_observation,
         native_diagnostics: None,
         transfer_admission,
+        fragment_responses: BTreeMap::new(),
+        fragment_responses_incomplete: true,
     };
     let Some(supervisor_pin) = &anchors.supervisor_sha256 else {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
@@ -1798,6 +1800,7 @@ fn inspect_capture(
         ));
     }
     result.supervisor_verified = true;
+    result.supervisor_success = observed["success"].as_bool();
     let stream = |name, witness: &serde_json::Value| -> io::Result<Vec<u8>> {
         let raw =
             read(name, DOCUMENT_LIMIT)?.ok_or_else(|| invalid("native capture stream missing"))?;
@@ -2117,6 +2120,7 @@ mod tests {
             generation: "1".into(),
             request_sha256: sha256(&req).to_string(),
             supervisor_verified: false,
+            supervisor_success: None,
             local_job_empty: None,
             protected_work_started: None,
             full_run_started: None,
@@ -2126,6 +2130,8 @@ mod tests {
             owner_observation: None,
             native_diagnostics: None,
             transfer_admission: None,
+            fragment_responses: BTreeMap::new(),
+            fragment_responses_incomplete: true,
         };
         result.record_dispatch(&[intent.as_slice(), stale.as_slice()].concat(), true, true);
         assert_eq!(result.full_run_started, None);

@@ -836,6 +836,7 @@ pub(super) fn execute(
                 scope: &scope,
                 config: config_pin,
                 generation,
+                provider: Some(role),
                 cpu,
                 deadline,
             },

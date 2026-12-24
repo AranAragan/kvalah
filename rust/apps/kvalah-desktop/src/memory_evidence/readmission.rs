@@ -146,6 +146,7 @@ mod tests {
             consent: "b".repeat(64),
             sha256: "c".repeat(64),
             clock_sha256: None,
+            receiver: None,
         };
         let previous = json!({
             "config":ack.config, "consent":ack.consent,
