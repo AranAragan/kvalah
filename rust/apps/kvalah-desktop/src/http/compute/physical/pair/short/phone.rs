@@ -1,4 +1,4 @@
-//! Read-only management observations from the already-authorized Android device.
+//! Scoped management of the already-authorized Android device.
 use super::*;
 use kvalah_memory_lab::android_control::{self, Status};
 use std::net::{SocketAddrV4, TcpStream};
@@ -281,6 +281,30 @@ fn usb_observation(
     run: &str,
     refresh: bool,
 ) -> io::Result<String> {
+    usb_command(
+        enrolled,
+        deadline,
+        if refresh {
+            "refresh-readiness"
+        } else {
+            "status"
+        },
+        run,
+        &[],
+    )
+}
+
+fn usb_command(
+    enrolled: &Enrollment,
+    deadline: Instant,
+    operation: &'static str,
+    run: &str,
+    extras: &[&str],
+) -> io::Result<String> {
+    ensure(
+        run.len() == 16 && run.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "S21 USB operation requires the enrolled run identifier",
+    )?;
     shell(
         enrolled,
         deadline,
@@ -294,16 +318,79 @@ fn usb_observation(
             PACKAGE,
             "--es",
             "op",
-            if refresh {
-                "refresh-readiness"
-            } else {
-                "status"
-            },
+            operation,
             "--es",
             "mt013_run",
             run,
-        ],
+        ]
+        .into_iter()
+        .chain(extras.iter().copied())
+        .collect::<Vec<_>>(),
     )
+}
+
+/// Consume only the app's explicit UI qualification consent and request a
+/// scoped observation. The handset does not reserve a transfer or bind TCP here.
+pub(super) fn prepare_ui(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    protocol: &str,
+    session: &lab::Session,
+    scope: &str,
+    before_submit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    ensure(
+        matches!(&expected.fragment, ReadGrant::UiQualification(_))
+            && expected.fragment.planned_role() == Some(Role::S21)
+            && pin(scope),
+        "S21 prepare requires the exact UI read grant",
+    )?;
+    let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
+    verify_usb_attachment(&enrolled, deadline)?;
+    verify_unlocked(&enrolled, deadline)?;
+    let run = expected.fragment.run();
+    match usb_status(&enrolled, deadline, run)? {
+        Status::SignedObservation { .. } => return Ok(false),
+        Status::UiQualificationArmed => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "S21 has no pending local consent for the registered UI qualification",
+            ));
+        }
+    }
+    let at: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis()
+        .try_into()
+        .map_err(io::Error::other)?;
+    let expires = session
+        .expires
+        .checked_mul(1000)
+        .ok_or_else(invalid)?
+        .min(at.checked_add(899_000).ok_or_else(invalid)?);
+    ensure(expires > at, "S21 qualification consent expired")?;
+    before_submit()?;
+    let reply = usb_command(
+        &enrolled,
+        deadline,
+        "prepare-ui",
+        run,
+        &[
+            "--es",
+            "mt013_scope",
+            scope,
+            "--ei",
+            "mt013_cache",
+            "0",
+            "--el",
+            "mt013_expires_ms",
+            &expires.to_string(),
+        ],
+    )?;
+    android_control::verify_submission(&reply)?;
+    Ok(true)
 }
 
 fn usb_status(enrolled: &Enrollment, deadline: Instant, run: &str) -> io::Result<Status> {

@@ -32,7 +32,7 @@ pub mod appcontainer;
 #[cfg(windows)]
 mod job_guard;
 #[cfg(windows)]
-pub use job_guard::{check_supervised_parent, current_process_birth};
+pub use job_guard::{check_live_job_process, check_supervised_parent, current_process_birth};
 #[cfg(windows)]
 pub fn kernel_uptime_ms() -> u64 {
     // SAFETY: this read-only Windows API takes no arguments or buffers.
@@ -87,9 +87,23 @@ pub struct OwnedProcess {
 
 impl OwnedProcess {
     pub fn spawn(command: Command) -> io::Result<Self> {
+        Self::spawn_with_limits(
+            command,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// Limit the owned Windows tree before its first instruction.
+    #[cfg(windows)]
+    pub fn spawn_with_cpu_cap(command: Command, cap: u8) -> io::Result<Self> {
+        Self::spawn_with_limits(command, Some(cap))
+    }
+
+    fn spawn_with_limits(command: Command, #[cfg(windows)] cap: Option<u8>) -> io::Result<Self> {
         let mut wrapped = CommandWrap::from(command);
         #[cfg(windows)]
-        let lifetime = job_guard::LifetimeJob::new()?;
+        let lifetime = job_guard::LifetimeJob::new(cap)?;
         #[cfg(windows)]
         wrapped
             .wrap(process_wrap::std::CreationFlags(

@@ -350,9 +350,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             "--memory-ui-qualification-consent"
                 | "--memory-ui-qualification-preflight"
                 | "--memory-ui-qualification-phone-status"
+                | "--memory-ui-qualification-phone-prepare"
                 | "--memory-ui-qualification-phone-refresh"
                 | "--memory-ui-qualification-observation-request"
                 | "--memory-ui-qualification-observe"
+                | "--memory-ui-qualification-observe-window"
                 | "--memory-ui-qualification-review-readiness"
         )
     );
@@ -710,6 +712,37 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
+    if mode == "--memory-ui-qualification-phone-prepare" {
+        let admission = short::prepare(path, &d, &plan)?;
+        let claim = || {
+            let _transition = transition_lock(&d)?;
+            let current = lab::check(path, &pinning, &scope, false)?;
+            check(
+                current.generation == session.generation
+                    && current.receipt == session.receipt
+                    && !path.join("short-network-consumed").try_exists()?
+                    && !path.join("consumed").try_exists()?
+                    && !path.join("mt013-phone-start-issued").try_exists()?,
+            )?;
+            d.create(
+                "mt013-ui-phone-prepare-issued",
+                session.generation.to_string().as_bytes(),
+            )
+            .map_err(io::Error::other)
+        };
+        return short::ui_gate::prepare_phone(
+            &admission,
+            short::ui_gate::WindowLaunch {
+                path,
+                profile: &d,
+                authority: &root,
+                recipe: &plan,
+                config: &pinning,
+                session: &session,
+            },
+            claim,
+        );
+    }
     if mode == "--memory-ui-qualification-phone-status" {
         let admission = short::prepare(path, &d, &plan)?;
         let status = admission.ui_phone_status(&root, &plan, &session)?;
@@ -741,6 +774,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Ok(());
     }
     let ui_observation = mode == "--memory-ui-qualification-observe";
+    let ui_window = mode == "--memory-ui-qualification-observe-window";
     if matches!(
         mode.to_str(),
         Some(
@@ -910,6 +944,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         || short_preflight
         || campaign_readiness
         || ui_observation
+        || ui_window
         || mode == "--memory-short-deliver";
     if mode == "--memory-short-owned" || mode == "--memory-campaign-owned" {
         windows::require_verified_parent()?;
@@ -1004,6 +1039,23 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let admission = short::prepare(path, &d, &plan)?;
         let generation = session.generation.to_string();
         monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+        if ui_window {
+            let cpu = monitor.governor.policy().cpu_target_pct;
+            monitor.finish_memory_gpu()?;
+            return short::ui_gate::capture_window(
+                &admission,
+                short::ui_gate::WindowLaunch {
+                    path,
+                    profile: &d,
+                    authority: &root,
+                    recipe: &plan,
+                    config: &pinning,
+                    session: &session,
+                },
+                cpu,
+                monitor.memory_guard.as_deref().ok_or_else(invalid)?,
+            );
+        }
         if campaign_readiness || ui_observation {
             monitor.cache_gate(lab::LabRole::Read)?;
             let traffic = monitor

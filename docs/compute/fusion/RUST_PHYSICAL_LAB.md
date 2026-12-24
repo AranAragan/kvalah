@@ -609,6 +609,17 @@ opening a provider connection or scoring a page.
 `--memory-ui-qualification-phone-status` reads the current S21 USB status
 through the enrolled ADB server and checks the installed image and screen.
 An armed consent and a listener for the selected run are separate states.
+The profile's `ui-observer.exe` must be the release Workspace image with
+`mt013-ui-qa` enabled and the exact observer digest bound in the route.
+`--memory-ui-qualification-observe-window` gives it an owned Windows Job
+with the active CPU cap and uses a new capture directory for the current
+generation. It keeps one QA window for all four periods. The observer waits
+for a scoped scoring grid after the two baseline windows.
+`--memory-ui-qualification-phone-prepare` rechecks the original baseline
+events and the live observer's PID, process birth and image before asking
+the app for a readiness observation. The app still requires its local
+single-use UI consent. This command can submit preparation once. It never
+opens a product listener.
 
 The UI route can bind readiness to its enrolled source and images by including
 `ui_readiness` with `candidate` (`commit`, `tree`, `helper`, `observer`),

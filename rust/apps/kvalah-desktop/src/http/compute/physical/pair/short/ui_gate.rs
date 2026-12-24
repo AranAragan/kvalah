@@ -1,8 +1,22 @@
-//! Read-only readiness for the registered UI qualification.
+//! Readiness and the owned Workspace observer for the registered UI qualification.
 use super::{full_gate, *};
 use kvalah_memory_lab::campaign_readiness::{self, Device, UiCandidate};
 
+mod window;
+
 const PROVIDERS: [Role; 3] = [Role::Rog, Role::Mac, Role::S21];
+const FILE_SHARE_READ: u32 = 1;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+pub(in super::super) struct WindowLaunch<'a> {
+    pub path: &'a Path,
+    pub profile: &'a Directory,
+    pub authority: &'a Directory,
+    pub recipe: &'a Spec,
+    pub config: &'a str,
+    pub session: &'a lab::Session,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +45,144 @@ fn build(admission: &Admission) -> io::Result<&Build> {
         "UI readiness build differs from the registered qualification route",
     )?;
     Ok(candidate)
+}
+
+pub(in super::super) fn capture_window(
+    admission: &Admission,
+    launch: WindowLaunch<'_>,
+    cpu: u8,
+    guard: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let candidate = build(admission)?;
+    let bound = full_gate::bind(
+        admission,
+        launch.recipe,
+        launch.config,
+        launch.session,
+        launch.authority,
+    )?;
+    let grant = bound.grant();
+    let scope = campaign_readiness::ui_session_scope(&grant, &candidate.candidate)?;
+    let generation = grant.generation;
+    let image = launch.path.join("ui-observer.exe");
+    let pinned = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&image)?;
+    let metadata = pinned.metadata()?;
+    ensure(
+        image.is_absolute()
+            && metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && fragment::digest_file(&image)? == candidate.candidate.observer,
+        "Dioxus observer differs from the qualified image",
+    )?;
+    guard()?;
+    let name = format!("ui-observer-{generation}");
+    ensure(
+        !launch.path.join(&name).try_exists()?,
+        "a Dioxus observer directory exists for this generation",
+    )?;
+    let expiry = grant.expires.checked_mul(1000).ok_or_else(invalid)?;
+    let request = json!({
+        "schema":1, "scope":scope, "generation":generation,
+        "expires_ms":expiry, "observer_sha256":candidate.candidate.observer,
+        "desktop_sha256":grant.desktop, "cpu_cap":cpu,
+        "coordinator_pid":std::process::id(), "boot_ms":kvalah_platform::kernel_uptime_ms(),
+    });
+    launch
+        .profile
+        .create(
+            &format!("{name}-request.json"),
+            &serde_json::to_vec(&request)?,
+        )
+        .map_err(io::Error::other)?;
+    let mut command = Command::new(&image);
+    command
+        .arg("--mt013-ui-capture")
+        .arg(launch.path.join(&name))
+        .args([
+            scope.as_str(),
+            generation,
+            candidate.candidate.observer.as_str(),
+            &expiry.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(
+            launch
+                .profile
+                .create_stream(&format!("{name}.stdout"))
+                .map_err(io::Error::other)?,
+        )
+        .stderr(
+            launch
+                .profile
+                .create_stream(&format!("{name}.stderr"))
+                .map_err(io::Error::other)?,
+        );
+    guard()?;
+    let mut child = OwnedProcess::spawn_with_cpu_cap(command, cpu)?;
+    let mut drained = false;
+    let observed = (|| {
+        let pid = child.id().ok_or_else(invalid)?;
+        let birth = child.process_birth()?;
+        let started = json!({
+            "schema":1,"scope":scope,"generation":generation,
+            "window_pid":pid,"process_birth":birth.to_string(),
+            "observer_sha256":candidate.candidate.observer,
+        });
+        launch
+            .profile
+            .create(
+                &format!("{name}-started.json"),
+                &serde_json::to_vec(&started)?,
+            )
+            .map_err(io::Error::other)?;
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                child.drain_after_exit(Duration::from_secs(5))?;
+                drained = true;
+                let terminal = json!({
+                    "schema":1,"scope":scope,"generation":generation,"window_pid":pid,
+                    "exit":exit.code(),"tree_empty":true,"boot_ms":kvalah_platform::kernel_uptime_ms()
+                });
+                launch
+                    .profile
+                    .create(
+                        &format!("{name}-terminal.json"),
+                        &serde_json::to_vec(&terminal)?,
+                    )
+                    .map_err(io::Error::other)?;
+                ensure(exit.success(), "Dioxus observer exited with an error")?;
+                let observation = launch
+                    .profile
+                    .child(&name, false)
+                    .map_err(io::Error::other)?;
+                ensure(
+                    observation
+                        .read("ui-window-trace.json", 256 * 1024)
+                        .map_err(io::Error::other)?
+                        .is_some(),
+                    "Dioxus observer exited before completing its scoped trace",
+                )?;
+                return Ok(());
+            }
+            guard()?;
+            thread::sleep(Duration::from_millis(75));
+        }
+    })();
+    match observed {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if !drained && let Err(cleanup) = child.terminate() {
+                return Err(io::Error::other(format!(
+                    "{error}. Dioxus observer Job cleanup: {cleanup}"
+                )));
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(in super::super) fn request(
@@ -62,6 +214,53 @@ pub(in super::super) fn request(
             "build":candidate.candidate,
             "planned_wire_bytes":admission.peer_reservations()?,
             "read_grants":admission.read_grant_subjects()?
+        })
+    );
+    Ok(())
+}
+
+pub(in super::super) fn prepare_phone(
+    admission: &Admission,
+    launch: WindowLaunch<'_>,
+    claim: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let candidate = build(admission)?;
+    let bound = full_gate::bind(
+        admission,
+        launch.recipe,
+        launch.config,
+        launch.session,
+        launch.authority,
+    )?;
+    let grant = bound.grant();
+    let scope = campaign_readiness::ui_session_scope(&grant, &candidate.candidate)?;
+    let peer = &admission.route.peers[&Role::S21];
+    phone::verify_build(
+        launch.authority,
+        peer,
+        &candidate.android_apk,
+        &candidate.providers[&Role::S21],
+    )?;
+    window::verify_baselines(
+        &launch,
+        &scope,
+        grant.generation,
+        &candidate.candidate.observer,
+    )?;
+    let submitted = phone::prepare_ui(
+        launch.authority,
+        peer,
+        &launch.recipe.packet.protocol,
+        launch.session,
+        &scope,
+        claim,
+    )?;
+    println!(
+        "{}",
+        json!({
+            "schema":1, "generation":grant.generation, "scope":scope,
+            "prepare_submitted":submitted, "existing_observation":!submitted,
+            "execution_permitted":false,
         })
     );
     Ok(())
