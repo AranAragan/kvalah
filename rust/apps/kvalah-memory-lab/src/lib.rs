@@ -16,6 +16,7 @@ mod fragment;
 mod identity;
 pub mod native_parity;
 pub mod offload_accounting;
+pub mod offload_routing;
 pub mod pilot_inputs;
 pub mod pilot_score;
 pub mod registered_storage;

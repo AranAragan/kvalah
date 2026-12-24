@@ -79,6 +79,16 @@ externally identified job and leaves the primary files untouched.
 cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- <evidence-dir> <commit> <Linux|macOS|Windows>
 ~~~
 
+Offload’s routing fixture retains the current counting loopback producer.
+The Rust reviewer checks all twenty observed routes and bridge-call counts against
+the fixed roster. Current receipts must capture whether the MCP reply explicitly
+reported local token calls. Historical receipts can be replayed with the pinned
+executable digest. They keep missing token counts visible.
+
+~~~text
+cargo +1.89.0 run --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_routing -- <auto.json> <commit> --binary <mcp-executable>
+~~~
+
 The `queued-rust-offload-accounting` policy runs the paired accounting,
 five-arm study and frozen-plan tests in Rust. The offline command reads
 sanitized receipt counters and preserves trial ordering, separate byte

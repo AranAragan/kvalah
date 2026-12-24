@@ -7,6 +7,9 @@ import tempfile
 import threading
 from pathlib import Path
 
+if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] != "--capture-only"):
+    raise SystemExit("expected binary, output, source SHA and optional --capture-only")
+capture_only = len(sys.argv) == 5
 binary = Path(sys.argv[1]).resolve()
 events = []
 
@@ -53,11 +56,14 @@ with tempfile.TemporaryDirectory() as t, http.server.HTTPServer(("127.0.0.1", 0)
             data = answer.get("structuredContent", {})
             route = data.get("route", {})
             actual = ("error" if answer.get("isError") else data.get("level"), len(events)-before)
-            if actual == (level, calls) and level in (1, 3):
-                assert data.get("localTokens", {}).get("calls", 0) == 0
+            local_tokens = data.get("localTokens", {})
+            if not capture_only and actual == (level, calls) and level in (1, 3):
+                assert local_tokens.get("calls", 0) == 0
             out["results"][name] = {"level": actual[0], "bridgeCalls": actual[1], "expected": (level, calls),
                                     "reason": route.get("reason"), "outcome": route.get("outcome"),
                                     "bytes": route.get("unreadBytes"), "ok": actual == (level, calls)}
+            if capture_only:
+                out["results"][name]["localTokensObserved"] = {"reported": "calls" in local_tokens, "calls": local_tokens.get("calls")}
         check("paths-only", 2, 1, paths=["logs.txt"])
         check("mixed", 2, 1, context="first", paths=["logs.txt"])
         check("already", 3, 0, alreadyRead=["./logs.txt"], paths=["logs.txt"])
@@ -83,4 +89,4 @@ out["failures"] = [k for k,v in out["results"].items() if not v["ok"]]
 with open(sys.argv[2], "x", encoding="utf8") as f:
     json.dump(out, f, indent=2)
 print("Counting stub", len(events), "requests, failures", out["failures"])
-sys.exit(int(bool(out["failures"])))
+sys.exit(int(not capture_only and bool(out["failures"])))
