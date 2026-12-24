@@ -15,7 +15,6 @@ permissions:
 
 env:
   RUST01_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
-  RUST01_ORIGINAL_LOCK: 24a7e49a95e6d306d4c1828fd661915d06e818205080427bbdb581a22bdc3002
   RUST01_EVIDENCE: rust/target/rust01-evidence
 
 jobs:
@@ -25,21 +24,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The Windows 7d7eaeb run reached Compute at 72m. The completed 606d9e8
+          # run took 8m35s for that step and the remaining Windows steps.
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             binary: kvalah-ctl.exe
-            node_arch: x64
+            execution_minutes: 90
           - os: macos-26
             target: aarch64-apple-darwin
             binary: kvalah-ctl
-            node_arch: arm64
+            execution_minutes: 70
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             binary: kvalah-ctl
-            node_arch: x64
+            execution_minutes: 60
     runs-on: ${{ matrix.os }}
-    # Windows reached the RPC smoke near minute 58, before the cold MSRV build.
-    timeout-minutes: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 80 || 60 }}
+    concurrency:
+      group: ${{ matrix.os == 'macos-26' && 'kvalah-hosted-mac-native-v1' || format('kvalah-hosted-native-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.os) }}
+      queue: max
+    # On fbd5390 the assigned ARM64 runner reached the MSRV success marker at the old
+    # 60-minute boundary. The tested Desktop build step was skipped after cancellation.
+    timeout-minutes: ${{ matrix.execution_minutes }}
     defaults:
       run:
         shell: bash
@@ -66,8 +71,8 @@ jobs:
       - name: Verify native architecture and candidate
         env:
           EXPECTED_HOST: ${{ matrix.target }}
-          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUST01_EVIDENCE"
           {
             printf 'commit=%s\n' "$(git rev-parse HEAD)"
@@ -76,26 +81,13 @@ jobs:
             printf 'runner_os=%s\nrunner_arch=%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
             printf 'run_id=%s\nrun_attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           } | tee "$RUST01_EVIDENCE/platform.txt"
-          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
-          if [ "$EXPECTED_HOST" = 'aarch64-apple-darwin' ]; then
-            test "$(uname -m)" = arm64
-            test "$RUNNER_ARCH" = ARM64
-          fi
           (cd rust && rustup show && rustc -vV && cargo -V) 2>&1 | tee "$RUST01_EVIDENCE/toolchain.log"
-          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx "host: $EXPECTED_HOST"
-          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx 'release: 1.100.1'
-          node --input-type=module - <<'NODE' | tee "$RUST01_EVIDENCE/runtime.json"
-          import { createHash } from 'node:crypto';
-          import { execFileSync } from 'node:child_process';
-          import { readFileSync } from 'node:fs';
-          const lock = createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex');
-          const runtime = { node: process.version, node_arch: process.arch, cargo_lock_sha256: lock };
-          console.log(JSON.stringify(runtime));
-          const gitLock = rev => createHash('sha256').update(execFileSync('git',['show',rev+':rust/Cargo.lock'])).digest('hex');
-          if (runtime.node !== 'v24.20.0' || runtime.node_arch !== process.env.EXPECTED_NODE_ARCH ||
-              lock !== gitLock(process.env.RUST01_CANDIDATE) ||
-              gitLock('76599d18ae4961f756ec72a06d94ed9ebf9eb95a') !== process.env.RUST01_ORIGINAL_LOCK) process.exitCode = 1;
-          NODE
+          node_version="$(node --version)"
+          node_arch="$(node -p process.arch)"
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \
+            "$PWD" "$RUST01_CANDIDATE" "$EXPECTED_HOST" "$RUST01_EVIDENCE/platform.txt" \
+            "$RUST01_EVIDENCE/toolchain.log" "$node_version" "$node_arch" | tee "$RUST01_EVIDENCE/runtime.json"
       - name: Check out the immutable Node oracle separately from the candidate
         run: |
           oracle="$RUNNER_TEMP/kvalah-node-oracle"
@@ -134,18 +126,38 @@ jobs:
       - name: Locked Rust workspace tests
         run: |
           # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
-          # The ignored real-vector check uses a local private fixture and is run separately.
-          (cd rust && cargo test --workspace --locked -- --include-ignored --skip tests::real_fragment_retry_and_corruption) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          # Replays requiring the frozen private inputs run in the local Memory Lab.
+          # Keep all other ignored tests, plus the public signed G/X regression, in CI.
+          (cd rust && cargo test --workspace --locked -- --include-ignored \
+            --skip tests::real_fragment_retry_and_corruption \
+            --skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \
+            --skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \
+            --skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \
+            --skip short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score \
+            --skip fragment::receiver::prepare_offline_broker_witnesses \
+            --skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \
+            --skip http::compute::physical::pair::short::cuda::tests::native_cuda_mailbox_observes_owned_process_io_and_terminal \
+            --skip archived_quality::tests::archived_trials_and_bias_controls_replay_without_the_model \
+            --skip memory_evidence::quality::tests::archived_qualification_stages_quality_and_rejects_relabelled_controls \
+            --skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
       - name: MT01 laboratory feature contracts
         run: |
           set -o pipefail
+          (cd rust && cargo test --locked -p kvalah-protocol --example mt01_apk_archive) 2>&1 | tee "$RUST01_EVIDENCE/mt01-apk-archive.log"
           (cd rust && cargo clippy --locked --all-targets -p kvalah-desktop -p kvalah-memory-lab --features kvalah-desktop/memory-transfer-lab -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/mt01-clippy.log"
           (cd rust && cargo test --locked -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-desktop.log"
           (cd rust && cargo build --locked --release -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-release.log"
           node --test scripts/lab/memory-transfer/verified-rows.test.mjs scripts/lab/memory-transfer/full-run-gate.test.mjs scripts/lab/memory-transfer/short-transition.test.mjs scripts/lab/memory-transfer/frames.test.mjs | tee "$RUST01_EVIDENCE/mt01-cache.log"
-          python -I -B scripts/lab/memory-transfer/test_outcome.py 2>&1 | tee "$RUST01_EVIDENCE/mt01-outcome.log"
+          (
+            cd rust
+            cargo test --locked -p kvalah-memory-lab --lib attempt_outcome &&
+            cargo test --locked -p kvalah-desktop --features memory-transfer-lab --test memory_cli
+          ) 2>&1 | tee "$RUST01_EVIDENCE/mt01-outcome.log"
           python -I -B scripts/lab/memory-transfer/test_page_bind.py 2>&1 | tee "$RUST01_EVIDENCE/mt01-page-bind.log"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            (cd rust && cargo test --locked -p kvalah-platform --lib appcontainer::tests::job_drain_) 2>&1 | tee "$RUST01_EVIDENCE/mt01-fragment-job-drain.log"
+          fi
       - name: Combined Desktop laboratory feature contracts
         run: |
           set -o pipefail
@@ -164,6 +176,7 @@ jobs:
         env:
           CTL: ${{ matrix.binary }}
         run: |
+          set -euo pipefail
           node --test rust/tests/parity/compare.test.mjs | tee "$RUST01_EVIDENCE/comparator.log"
           node rust/tests/parity/run.mjs integrity | tee "$RUST01_EVIDENCE/integrity.json"
           for profile in debug release; do
@@ -173,30 +186,12 @@ jobs:
               test "$(lipo -archs "$binary")" = arm64
             fi
             node rust/tests/parity/run.mjs replay "$binary" "$RUST01_EVIDENCE/$profile-parity.json"
-            node rust/tests/parity/run.mjs candidate "$binary" "$RUST01_EVIDENCE/$profile-observations.json" > /dev/null
+            "$binary" candidate rust/tests/fixtures/cases.json > "$RUST01_EVIDENCE/$profile-observations.json"
           done
           git diff --exit-code HEAD -- rust/Cargo.lock
-          node --input-type=module - "$RUST01_EVIDENCE" <<'NODE' | tee "$RUST01_EVIDENCE/required-checks.json"
-          import { readFileSync } from 'node:fs';
-          import { join } from 'node:path';
-          const dir = process.argv[2];
-          const tests = readFileSync(join(dir, 'rust-tests.log'), 'utf8');
-          const results = [...tests.matchAll(/test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
-          const passed = results.reduce((sum, [, count]) => sum + Number(count), 0);
-          const unpassed = results.some(([, , failed, ignored]) => Number(failed) || Number(ignored));
-          const profiles = Object.fromEntries(['debug', 'release'].map(profile => {
-            const report = JSON.parse(readFileSync(join(dir, `${profile}-parity.json`)));
-            const exact = report.counts.EXACT_MATCH ?? 0;
-            const valid = report.status === 'PASS' && report.oracle_matches_golden && report.case_count === 91 &&
-              exact === 91 && Object.keys(report.counts).length === 1;
-            return [profile, { exact, valid }];
-          }));
-          const original = readFileSync(join(dir,'original-tests.log'),'utf8');
-          const originalCount = [...original.matchAll(/test result: ok\. (\d+) passed;/g)].reduce((n,m)=>n+Number(m[1]),0);
-          const ok = originalCount === 16 && passed > originalCount && !unpassed && Object.values(profiles).every(result => result.valid);
-          console.log(JSON.stringify({ status: ok ? 'PASS' : 'FAIL', rust_tests_passed: passed, profiles }));
-          if (!ok) process.exitCode = 1;
-          NODE
+          review=rust/target/release/examples/native_parity_report
+          if [ "$RUNNER_OS" = Windows ]; then review="$review.exe"; fi
+          "$review" "$RUST01_EVIDENCE" rust/tests/fixtures | tee "$RUST01_EVIDENCE/required-checks.json"
       - name: Signed transport, isolated Python and private Electron IPC
         run: |
           ext=""
@@ -204,8 +199,9 @@ jobs:
           bin="$PWD/rust/target/release"
           node rust/crates/kvalah-security/tests/interop.mjs "$bin/examples/security_probe$ext" > "$RUST01_EVIDENCE/security.json"
           node rust/crates/kvalah-transport/tests/loopback.mjs "$bin/examples/transport_lab$ext" --bench --rtt --output "$RUST01_EVIDENCE/transport.json"
+          (cd rust && cargo test --locked -p kvalah-python --example b06_summary)
           node rust/crates/kvalah-python/tests/matrix.mjs "$bin/examples/supervise-fixture$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/supervisor.json" --bench
-          node rust/crates/kvalah-python/tests/b06-summary.mjs "$RUST01_EVIDENCE/supervisor.json" "$RUST01_EVIDENCE/b06-gates.json"
+          "$bin/examples/b06_summary$ext" "$RUST01_EVIDENCE/supervisor.json" > "$RUST01_EVIDENCE/b06-gates.json"
           node rust/desktop/tests/ipc.mjs "$bin/kvalah-daemon$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/ipc.json"
           node rust/desktop/tests/ipc-bench.mjs "$bin/kvalah-daemon$ext" "$RUST01_EVIDENCE/ipc-bench.json"
           display=()
@@ -273,6 +269,13 @@ jobs:
             "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/remote-evaluation-rust-worker.json"
           KVALAH_RUST06_REDUCER=1 node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs \
             "$examples/coordinator_lab$ext" "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-compute-reducer.json"
+          witness="$RUST01_EVIDENCE/mixed-compute-reducer.json"
+          case "$RUNNER_OS" in Windows) platform=win32 ;; Linux) platform=linux ;; macOS) platform=darwin ;; *) exit 1 ;; esac
+          case "$RUNNER_ARCH" in X64) architecture=x64 ;; ARM64) architecture=arm64 ;; *) exit 1 ;; esac
+          if [ "$RUNNER_OS" = macOS ]; then checksum="$(shasum -a 256 "$witness")"; else checksum="$(sha256sum "$witness")"; fi
+          cargo run --quiet --release --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example review_drained_recovery -- \
+            "$witness" "$RUST01_CANDIDATE" "$platform" "$architecture" "${checksum%% *}" \
+            > "$RUST01_EVIDENCE/mixed-compute-reducer-rust.json"
       - name: Signed managed CPU training and paired Quality Gate
         run: |
           set -euo pipefail
@@ -444,11 +447,12 @@ jobs:
         if: ${{ !cancelled() && matrix.target == 'aarch64-apple-darwin' && steps.locked_build.outcome == 'success' }}
         run: |
           (
+            set -euo pipefail
             cd rust
             rustup toolchain install 1.89.0 --profile minimal --no-self-update
             rustc +1.89.0 -vV
-            cargo +1.89.0 build --workspace --locked --target-dir target/msrv
-            cargo +1.89.0 test --workspace --locked --target-dir target/msrv
+            time cargo +1.89.0 build --workspace --locked --target-dir target/msrv
+            time cargo +1.89.0 test --workspace --locked --target-dir target/msrv
             git diff --exit-code HEAD -- Cargo.lock
             echo 'Rust 1.89.0 build PASS'
           ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
@@ -459,19 +463,9 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then executable=kvalah-desktop.exe; fi
           tar -czf "$RUST01_EVIDENCE/desktop-test-build.tar.gz" \
             -C "$PWD/rust/target/release" "$executable" -C "$PWD" LICENSE LICENSE-MIT
-          node --input-type=module - "$executable" <<'NODE' > "$RUST01_EVIDENCE/desktop-test-build.json"
-          import {createHash} from 'node:crypto';
-          import {readFileSync} from 'node:fs';
-          import {join} from 'node:path';
-          const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
-          const name = process.argv[2];
-          console.log(JSON.stringify({
-            source: process.env.RUST01_CANDIDATE, name, arch: process.arch, platform: process.platform,
-            profile: 'release', sha256: sha(join('rust/target/release', name)),
-            licenses: {LICENSE: sha('LICENSE'), 'LICENSE-MIT': sha('LICENSE-MIT')},
-            package_sha256: sha(join(process.env.RUST01_EVIDENCE, 'desktop-test-build.tar.gz'))
-          }));
-          NODE
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \
+            --record-desktop-build "$PWD" "$RUST01_CANDIDATE" "${{ matrix.target }}" \
+            > "$RUST01_EVIDENCE/desktop-test-build.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -502,6 +496,14 @@ jobs:
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           rustc +1.89.0 -vV | tee "$RUST01_EVIDENCE/msrv.log"
           tr -d '\r' < "$RUST01_EVIDENCE/msrv.log" | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Pin the interpreter for Windows MSRV sidecar tests
+        run: |
+          set -euo pipefail
+          python -I -S -c "import pathlib, sys; p=pathlib.Path(sys.executable); assert sys.version_info[:2] == (3, 12) and p.is_absolute() and p.is_file() and sys.executable == sys._base_executable; print('KVALAH_RUST02_PYTHON=' + str(p))" | tr -d '\r' >> "$GITHUB_ENV"
+          python -I -S --version 2>&1 | tee -a "$RUST01_EVIDENCE/msrv.log"
       - name: Windows MSRV locked workspace build
         run: |
           set -euo pipefail
@@ -521,6 +523,9 @@ jobs:
   macos-cpu-rpc:
     name: Darwin ARM64 RPC with CPU-only llama.cpp
     runs-on: macos-26
+    concurrency:
+      group: kvalah-hosted-mac-integration-v1
+      queue: max
     timeout-minutes: 25
     env:
       CUDA_VISIBLE_DEVICES: '-1'

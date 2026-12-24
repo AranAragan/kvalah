@@ -550,6 +550,8 @@ async fn controlled_training_two_rounds_enforce_quorum_late_delivery_and_quality
         .unwrap();
     assert_eq!(validated["status"], "VALIDATED");
     drop(registry);
+    app.stop();
+    app.store.close().unwrap().resolve().await.unwrap();
     drop(app);
     let app = Coordinator::open(profile, signer(51), time).await.unwrap();
     app.enable_fusion_evaluation().await.unwrap();
@@ -1057,21 +1059,9 @@ async fn evaluation_only_protocol_verifies_calibration_and_isolates_test_receipt
 
     // Simulate lost ACK and then restart the profile before querying the durable result.
     app.stop();
+    app.store.close().unwrap().resolve().await.unwrap();
     drop(app);
-    let mut reopened = None;
-    for _ in 0..30 {
-        match Coordinator::open(profile.clone(), signer(31), time.clone()).await {
-            Ok(app) => {
-                reopened = Some(app);
-                break;
-            }
-            Err(e) if e.code == ErrorCode::Conflict => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await
-            }
-            Err(e) => panic!("{e}"),
-        }
-    }
-    let app = reopened.expect("isolated writer should reopen");
+    let app = Coordinator::open(profile, signer(31), time).await.unwrap();
     app.enable_fusion_evaluation().await.unwrap();
     w.session(&app).await;
     let status = w

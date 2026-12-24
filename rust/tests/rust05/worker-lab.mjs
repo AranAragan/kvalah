@@ -80,10 +80,16 @@ export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synt
     }};
 }
 
-export function outbox(profile){
+export function outbox(profile,{previous=false}={}){
   const dir=path.join(profile,'outbox');
-  return fs.readdirSync(dir).filter(id=>/^[0-9a-f]{64}$/.test(id)).map(id=>({
-    record:JSON.parse(fs.readFileSync(path.join(dir,id,'meta.json'),'utf8')),
-    bytes:fs.readFileSync(path.join(dir,id,'update.safetensors')),
-  }));
+  return fs.readdirSync(dir).filter(id=>/^[0-9a-f]{64}$/.test(id)).map(id=>{
+    const home=path.join(dir,id);
+    const record=JSON.parse(fs.readFileSync(path.join(home,'meta.json'),'utf8'));
+    const bytes=fs.readFileSync(path.join(home,'update.safetensors'));
+    if(!previous)return {record,bytes};
+    let prior;
+    try{prior=JSON.parse(fs.readFileSync(path.join(home,'previous.json'),'utf8'));}
+    catch(error){if(error.code!=='ENOENT')throw error;}
+    return {record,bytes,previous:prior};
+  });
 }

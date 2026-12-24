@@ -760,22 +760,6 @@ mod tests {
         assert_eq!(proof["source"]["status"], "official_revision_verified");
         assert_eq!(proof["conversion"]["status"], "local_attestation");
         assert_eq!(proof["conversion"]["publisher_signed"], false);
-        let mut der = vec![
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20,
-        ];
-        der.extend_from_slice(&[42; 32]);
-        let identity =
-            LabIdentity::from_pkcs8("proj-423456781234".into(), &STANDARD.encode(der)).unwrap();
-        let profile = Profile::create(&tmp.path().join("coordinator"), Backend::Rust).unwrap();
-        let coordinator = Coordinator::open(profile, identity, system_clock())
-            .await
-            .unwrap();
-        let saved = persist(&coordinator, hash, proof).await.unwrap();
-        let catalog = coordinator.desktop_catalog().await.unwrap();
-        assert_eq!(saved["provenance"], "locally_attested");
-        assert_eq!(catalog["variants"][0]["files_digest"], json!(hash));
-        assert_eq!(catalog["variants"][0]["provenance"], "locally_attested");
         let mut wrong_revision = hub.clone();
         wrong_revision["sha"] = json!("untrusted");
         assert!(
@@ -788,7 +772,43 @@ mod tests {
             )
             .is_err()
         );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = verify(
+            request.clone(),
+            manifest.clone(),
+            sha256(b"local manifest"),
+            hub.clone(),
+            &cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Some(ErrorCode::Stopped.name()));
         std::fs::write(output.join("config.json"), b"invalid altered bytes").unwrap();
         assert!(verify(request, manifest, sha256(b"local manifest"), hub, &stop).is_err());
+
+        // Finish cleaning up the model inventory before opening a SQLite writer.
+        tmp.close().unwrap();
+        let tmp = kvalah_platform::private_tempdir().unwrap();
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&[42; 32]);
+        let identity =
+            LabIdentity::from_pkcs8("proj-423456781234".into(), &STANDARD.encode(der)).unwrap();
+        let profile = Profile::create(&tmp.path().join("coordinator"), Backend::Rust).unwrap();
+        let coordinator = Coordinator::open(profile, identity, system_clock())
+            .await
+            .unwrap();
+        let saved = persist(&coordinator, hash, proof).await;
+        let catalog = coordinator.desktop_catalog().await;
+        coordinator.close().await.unwrap();
+        tmp.close().unwrap();
+
+        let saved = saved.unwrap();
+        let catalog = catalog.unwrap();
+        assert_eq!(saved["provenance"], "locally_attested");
+        assert_eq!(catalog["variants"][0]["files_digest"], json!(hash));
+        assert_eq!(catalog["variants"][0]["provenance"], "locally_attested");
     }
 }

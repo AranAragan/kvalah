@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}
-  cancel-in-progress: ${{ !(github.event_name != 'push') }}
+  group: ci-${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -32,7 +32,10 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Verify acceptance workflow topology
-        run: python3 rust/tests/offload/check_workflow_topology.py
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology"
+          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-quality-fixtures "$GITHUB_WORKSPACE"
       - name: Syntax check (node --check)
         run: npm run check
       - name: Tests
@@ -46,7 +49,7 @@ jobs:
           npm test
       - name: Test macOS ZIP validation
         if: matrix.node == 24
-        run: python3 -m unittest discover -s test -p 'test_mac_archive.py'
+        run: cargo +1.89.0 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive
 
   package:
     name: Packaging smoke build (Linux, unpacked)
@@ -74,6 +77,9 @@ jobs:
   mac-update:
     name: macOS ARM64 packaging and self-update smoke
     runs-on: macos-15
+    concurrency:
+      group: kvalah-hosted-mac-integration-v1
+      queue: max
     needs: [test, compute-cpu]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -87,24 +93,27 @@ jobs:
       - run: npm ci
       - run: npm test -- test/mac-updater.test.mjs
       - name: Build ARM64 DMG and ZIP and launch from the extracted archive
-        run: npm run dist:mac -- arm64
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kvalah-macos-zip"
+          cargo +1.89.0 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive
+          export KVALAH_CI_MAC_ZIP_RUST_BIN="$CARGO_TARGET_DIR/release/examples/verify_macos_archive"
+          test -x "$KVALAH_CI_MAC_ZIP_RUST_BIN"
+          npm run dist:mac -- arm64
       - name: Update an installed copy with the real helper, open and codesign
-        run: node scripts/mac-update-smoke.mjs release
+        run: node scripts/mac-update-smoke.mjs release "$RUNNER_TEMP/kvalah-macos-zip/release/examples/verify_macos_archive"
       - name: Write macOS package hashes
         run: |
-          cat release/*-mac-arm64.verified.sha256 > release/macos-arm64-SHA256SUMS.txt
-          (cd release && shasum -a 256 -c macos-arm64-SHA256SUMS.txt)
-          node --input-type=module <<'NODE'
-          import { execFileSync } from 'node:child_process';
-          import { createHash } from 'node:crypto';
-          import { readFileSync, writeFileSync } from 'node:fs';
-          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
-          writeFileSync('release/macos-arm64-source.json', JSON.stringify({
-            source: git('rev-parse', 'HEAD'),
-            tree: git('rev-parse', 'HEAD^{tree}'),
-            cargo_lock_sha256: createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex'),
-          }) + '\n');
-          NODE
+          set -euo pipefail
+          sums=(release/*-mac-arm64.verified.sha256)
+          test "${#sums[@]}" = 1
+          test -f "${sums[0]}"
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example macos_package_provenance -- \
+            release "${sums[0]}" rust/Cargo.lock "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
+            > release/macos-arm64-source.json
+          cp "${sums[0]}" release/macos-arm64-SHA256SUMS.txt
       - name: Upload ARM64 test packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -122,11 +131,15 @@ jobs:
           path: |
             release/macos-arm64-SHA256SUMS.txt
             release/macos-arm64-source.json
+            release/*-mac-arm64.verification.json
           if-no-files-found: error
 
   mlx-parity:
     name: FP32 PyTorch and MLX parity (macOS ARM64 CPU)
     runs-on: macos-latest
+    concurrency:
+      group: kvalah-hosted-mac-integration-v1
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -141,9 +154,14 @@ jobs:
         env:
           PYTHONPATH: compute/python
         run: |
+          set -euo pipefail
           test "$(uname -m)" = arm64
-          python compute/python/tests/check_expert_parity.py --mlx-device cpu --out fusion-fp32-mac.json
-          python -c 'from kvalah_compute.darwin_memory import FootprintTrace; exec("with FootprintTrace() as trace:\n assert trace.mark() > 0\n print({\"baseline\": trace.baseline, \"peak\": trace.peak})")' > fusion-darwin-footprint.txt
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          python -B compute/python/tests/check_expert_parity.py --mlx-device cpu --numeric-only \
+            --out fusion-fp32-mac.json --witness fusion-fp32-witness.json
+          python -B -c 'import json; from kvalah_compute.darwin_memory import FootprintTrace; exec("with FootprintTrace() as trace:\n sample = trace.mark()\n print(json.dumps({\"baseline\": trace.baseline, \"peak\": trace.peak, \"sample\": sample}))")' > fusion-darwin-footprint.txt
+          cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example fp32_fixture_verify -- \
+            fusion-fp32-witness.json fusion-darwin-footprint.txt > fusion-fp32-rust-acceptance.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -151,6 +169,8 @@ jobs:
           path: |
             fusion-fp32-mac.json
             fusion-darwin-footprint.txt
+            fusion-fp32-witness.json
+            fusion-fp32-rust-acceptance.json
           if-no-files-found: error
 
   compute-cpu:
@@ -181,10 +201,21 @@ jobs:
           node --test --test-concurrency=1 test/compute2-stability.test.mjs test/compute2-e2e.test.mjs test/compute2-python.test.mjs test/fusion.test.mjs test/fusion-production.test.mjs | tee compute-cpu-test.log
           ! grep -Ei '^.*# skip .* (not available|runtime)' compute-cpu-test.log | grep -vi 'mlx'
       - run: node scripts/fusion-stream-smoke.mjs fusion-stream-smoke.jsonl short
-      - run: node scripts/fusion-shard-smoke.mjs fusion-shard-smoke.json small
+      - name: Native Fusion shard smoke
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kvalah-fusion-shard"
+          cargo +1.89.0 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example shard_smoke
+          printf 'KVALAH_FUSION_SHARD_CHECKOUT %s %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+          env PATH= "$CARGO_TARGET_DIR/release/examples/shard_smoke" fusion-shard-smoke.json small
       - name: Upload CPU test log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: compute-cpu-test-log
-          path: compute-cpu-test.log
+          path: |
+            compute-cpu-test.log
+            fusion-stream-smoke.jsonl
+            fusion-shard-smoke.json
+          if-no-files-found: error

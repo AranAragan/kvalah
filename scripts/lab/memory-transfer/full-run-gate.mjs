@@ -2,8 +2,9 @@
 import {createHash} from "node:crypto";
 import {lstatSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
-import {checkTranscript} from "./receipts.mjs";
+import {readTrafficTranscript, verifyTrafficEvidence} from "./traffic-evidence.mjs";
 import {checkCurrentSession, generation, peerRoles as roles} from "./session-readiness.mjs";
+import {assessUiEvidence} from "./ui-evidence.mjs";
 
 const protocolDigest = "057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff";
 const targetDigest = "8cc93096b735177e6226dc308bd52623e30cef194ea739e52e855f3f257375e5";
@@ -49,18 +50,22 @@ export function checkReadiness(files, run) {
     build(d) {
       return gitId(run.commit) && gitId(run.tree) && digest(run.desktop) && digest(run.helper) &&
         digest(d.android_apk) && digest(d.android_native) && digest(d.cargo_lock) && scoped(d, run) &&
-        roles.every(role => digest(d.peer_binaries?.[role]));
+        roles.every(role => digest(d.peer_binaries?.[role]) && digest(d.peer_pins?.[role]) &&
+          d.peer_pins[role] === run.partnerPins?.[role]);
     },
     protocol(d) {
       return d.digest === protocolDigest;
     },
     isolation(d) {
-      const byRole = new Map(d.processes.map(process => [process.role,process]));
-      return scoped(d,run) && byRole.size === 3 && d.processes.length === 3 &&
-        new Set(d.processes.map(probe=>probe.pid)).size === 3 &&
-        ["broker", "read-helper", "cuda"].every(role => {
-          const p = byRole.get(role);
-          return p && count(p.pid) && p.pid > 0 && count(p.parent_pid) && p.parent_pid > 0 &&
+      const helpers = d.processes.filter(p=>p.role==="read-helper");
+      return scoped(d,run) && d.processes.length === roles.length + 2 &&
+        new Set(d.processes.map(p=>p.pid)).size === d.processes.length &&
+        ["broker", "cuda"].every(role=>d.processes.filter(p=>p.role===role&&p.peer===undefined).length===1) &&
+        helpers.length === roles.length &&
+        roles.every(peer=>helpers.some(p=>p.peer===peer && p.binary===run.helper &&
+          digest(run.partnerPins?.[peer]) && p.read_fragment.peer_pin===run.partnerPins[peer])) &&
+        d.processes.every(p => {
+          return count(p.pid) && p.pid > 0 && count(p.parent_pid) && p.parent_pid > 0 &&
             digest(p.binary) && p.token === "AppContainer" && p.unlisted_handles === 0 &&
             p.read_fragment?.pid === p.pid && p.read_fragment.bytes === 3072 && digest(p.read_fragment.sha256) &&
             ["full_source", "alternate_path", "unrelated_file", "wrong_fragment"].every(key => {
@@ -69,7 +74,7 @@ export function checkReadiness(files, run) {
                 (denial.source === "python_errno" && denial.code === 13));
             }) &&
             timeOrder([p.started_ms,p.read_fragment.at_ms,p.exited_ms,p.empty_job_ms]);
-        }) && byRole.get("read-helper").binary === run.helper;
+        });
     },
     traffic(d) {
       return scoped(d,run) && d.shared_probe?.length === 3 && d.rows_scored < 128 &&
@@ -101,7 +106,8 @@ export function checkReadiness(files, run) {
       });
     },
     stop(d) {
-      return scoped(d,run) && phases.every(phase => {
+      return scoped(d,run) && d.attempts.length === phases.length &&
+        new Set(d.attempts.map(attempt => attempt.generation)).size === phases.length && phases.every(phase => {
         const e = d.attempts.find(attempt=>attempt.phase===phase);
         return e && generation(e.generation) && generation(e.next_generation) &&
           e.generation === e.terminal_generation && e.next_generation !== e.generation &&
@@ -111,11 +117,7 @@ export function checkReadiness(files, run) {
       });
     },
     ui(d) {
-      return scoped(d,run) && ["edit","panel","scroll","stop"].every(action =>
-        d.events.some(e=>e.action===action && e.pid===d.window_pid && e.state==="under-load" &&
-          timeOrder([e.ingress_ms,e.handler_ms,e.dom_ms,e.render_ms]))) &&
-        !d.events.some(e=>e.lost === true) &&
-        ["before","under-load","after"].every(state=>d.events.some(e=>e.state===state));
+      return scoped(d,run) && assessUiEvidence(d).accepted;
     },
     compatibility(d) {
       return scoped(d,run) && gitId(d.parent_mt) && gitId(d.parent_ne) && gitId(d.test_tree) &&
@@ -154,7 +156,7 @@ export function requiresFullGate(mode,n) {
   return typeof mode === "string" && mode.startsWith("score-") && n >= 128;
 }
 
-export function assessFullReadiness({profile, routePin, approved, authority, packet}, now = Date.now()) {
+export function assessFullReadiness({profile, routePin, approved, authority, packet}, now) {
   const evidenceDir=join(profile,"full-run-evidence");
   const files={};
   const reasons=[];
@@ -166,11 +168,14 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
     if(index.schema!==2||Object.hasOwn(index,"generation")||Object.hasOwn(index,"profile_binding")||
       authority.route!==routePin||authority.desktop!==approved||authority.action!==packet.mode||
       authority.rows!==packet.n||authority.input!==packet.files["rows.json"])throw Error("gate scope");
-    const helper=sha(readFileSync(route.app));
-    if(helper!==route.client_sha256 || index.helper!==helper || index.desktop!==approved)throw Error("gate build");
+    const launcher = authority.campaign_launcher;
+    const helper=route.broker ? launcher?.helper : sha(readFileSync(route.app));
+    if(!digest(helper) || helper!==(route.broker?.helper ?? route.client_sha256) ||
+      index.helper!==helper || index.desktop!==approved)throw Error("gate build");
     run={commit:index.commit,tree:index.tree,desktop:approved,helper,
-      partnerPins:Object.fromEntries(roles.map(role=>[role,route[role]?.pin])),
-      peerBudgets:route.planned_wire_bytes};
+      partnerPins:Object.fromEntries(roles.map(role=>[role,route.peers?.[role]?.peer ?? route[role]?.pin])),
+      peerBudgets:launcher?.planned_wire_bytes ?? route.planned_wire_bytes,
+      peerReadGrants:launcher?.read_grants ?? route.planned_read_grants};
     for(const name of sources) {
       try {
         const bytes=checkedFile(join(evidenceDir,name+".json"),index.files[name]);
@@ -180,14 +185,18 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
       }
     }
     if (files.traffic) {
-      for(const peer of files.traffic.shared_probe) {
-        if(!roles.includes(peer.role))throw Error("unexpected gate peer");
-        const raw=checkedFile(join(evidenceDir,peer.role+".ndjson"),index.files[peer.role]);
-        const messages=raw.toString("utf8").trimEnd().split(/\r?\n/).map(line=>JSON.parse(line));
-        const verified=checkTranscript(messages,run.partnerPins[peer.role],join(evidenceDir,peer.role));
-        const fragment=messages.find(message=>message.op==="G"&&message.status===1);
-        peer.verified_fragment=fragment?.id;
-        peer.verified_uses=verified.get;
+      const document = files.traffic;
+      delete files.traffic;
+      try {
+        const transcripts = Object.fromEntries(roles.map(role => {
+          const raw = checkedFile(join(evidenceDir,role+".ndjson"),index.files[role]);
+          return [role,readTrafficTranscript(raw,role,run.partnerPins[role],join(evidenceDir,role))];
+        }));
+        // The native launcher attests the independently approved index that
+        // pins this recorded qualification and the enrolled production builds.
+        files.traffic = verifyTrafficEvidence(document,run,files.build?.traffic_probe,transcripts);
+      } catch {
+        // A report cannot supply its own verified use or make a failed source complete.
       }
     }
   } catch {
@@ -198,7 +207,7 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
     const path = join(profile, "session-readiness.json");
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) throw Error("current evidence path");
-    checkCurrentSession(JSON.parse(readFileSync(path)), authority, run, files.build, now);
+    checkCurrentSession(JSON.parse(readFileSync(path)), authority, run, files.build, now ?? Date.now());
   } catch {
     reasons.push("current_session");
   }

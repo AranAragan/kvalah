@@ -7,6 +7,7 @@ import runpy
 
 kernel = runpy.run_path(str(Path(__file__).with_name("kernel.py")))
 verify_page_bind = kernel["verify_page_bind"]
+read_protected_page = kernel["read_protected_page"]
 
 
 def sha(data):
@@ -49,6 +50,25 @@ class PageBindTests(unittest.TestCase):
             (root / "cuda-page-bind.json").write_text(json.dumps(document), encoding="utf-8")
             with self.assertRaises(ValueError):
                 verify_page_bind(root, 1)
+
+    def test_measured_read_is_the_first_fragment_of_the_validated_tensor_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "page-0"
+            first, second = b"a" * 3072, b"b" * 3072
+            source.write_bytes(first + second)
+            bound = {"digest": sha(first + second), "bytes": 6144}
+            data, record = read_protected_page(source, bound, sha(first))
+            self.assertEqual(data, first + second)
+            self.assertEqual([record["position"], record["offset"], record["bytes"], record["sha256"]],
+                             [0, 0, len(first), sha(data[:3072])])
+            self.assertLessEqual(int(record["started_ns"]), int(record["finished_ns"]))
+            with self.assertRaises(ValueError):
+                read_protected_page(source, bound, sha(second))
+            with self.assertRaises(ValueError):
+                read_protected_page(source, dict(bound, bytes=3072), sha(first))
+            source.write_bytes(first + b"c" * 3072)
+            with self.assertRaises(ValueError):
+                read_protected_page(source, bound, sha(first))
 
 
 if __name__ == "__main__":

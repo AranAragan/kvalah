@@ -11,6 +11,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 mod http;
 mod local_workspace;
+#[cfg(feature = "memory-transfer-lab")]
+mod memory_archive;
+#[cfg(feature = "memory-transfer-lab")]
+mod memory_evidence;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod memory_nvml;
 mod ownership;
 mod profile_migration;
 
@@ -147,12 +153,215 @@ async fn main() -> io::Result<()> {
     let first = args
         .next()
         .ok_or_else(|| io::Error::other("missing lab profile"))?;
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if first == "--memory-nvml-sensor" {
+        return memory_nvml::worker(args);
+    }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if first == http::SANDBOX_WORKER {
+        return http::fragment_sandbox_worker(args);
+    }
     if first == "--version" {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected version argument"));
         }
         println!("Kvalah Workspace service 0.10.0");
         return Ok(());
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if let Some(operation) = match first.to_str() {
+        Some("--memory-evidence-inspect") => Some(memory_evidence::Operation::Inspect),
+        Some("--memory-evidence-prepare") => Some(memory_evidence::Operation::Prepare),
+        Some("--memory-evidence-verify") => Some(memory_evidence::Operation::Verify),
+        _ => None,
+    } {
+        return memory_evidence::cli(operation, args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-attempt-outcome" {
+        return memory_evidence::outcome::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-campaign-traffic" {
+        return memory_evidence::campaign_traffic_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-build-input" {
+        return memory_evidence::build::stage(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-quality-input" {
+        return memory_evidence::quality::stage(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-qualification-traffic" {
+        return memory_evidence::qualification_traffic::stage_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-traffic-source-pins" {
+        return memory_evidence::qualification_traffic::source_pins_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-pilot-inputs" {
+        return memory_evidence::pilot_inputs::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-pilot-score" {
+        return memory_evidence::pilot_inputs::score_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stand-readiness" {
+        return memory_evidence::stand_readiness_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-native-capture" {
+        return memory_evidence::capture_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-replay-warm-evidence" {
+        return memory_evidence::replay_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-preconnect-stop" {
+        return memory_evidence::stop_probe::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-stop-readmission" {
+        return memory_evidence::readmission::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-capture-compatibility-ancestry" {
+        return memory_evidence::compatibility::capture_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-compatibility-ancestry" {
+        return memory_evidence::compatibility::verify_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-isolation-input" {
+        return memory_evidence::stage_isolation_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-hosted-ci-roster" {
+        return memory_evidence::hosted_ci::roster_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-collect-hosted-ci" {
+        return memory_evidence::hosted_ci::collect_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if matches!(
+        first.to_str(),
+        Some("--memory-capture-hosted-workflows" | "--memory-review-hosted-workflows")
+    ) {
+        return memory_evidence::hosted_ci::workflow_sources_cli(
+            first == "--memory-capture-hosted-workflows",
+            args,
+        );
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-hosted-ci-input" {
+        return memory_evidence::hosted_ci::stage_input(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-hosted-ci" {
+        return memory_evidence::hosted_ci_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-plan" {
+        return memory_evidence::local_mac::plan(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-review-format" {
+        return memory_evidence::local_mac::review::format_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-review-topology" {
+        return memory_evidence::local_mac::review::topology_cli(args);
+    }
+
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-review-native" {
+        return memory_evidence::local_mac::review::native_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-review-package-stop" {
+        return memory_evidence::local_mac::review::packaging::cli(args);
+    }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if first == "--memory-local-mac-ci-inspect" {
+        return memory_evidence::local_mac::inspect(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-android-wire" || first == "--memory-verify-android-quota" {
+        return memory_evidence::wire_cli(first == "--memory-verify-android-quota", args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-cuda-denials" {
+        return memory_evidence::cuda_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-check-ui-qualification" || first == "--memory-stage-ui-qualification" {
+        return memory_evidence::ui_qualification_cli(
+            first == "--memory-stage-ui-qualification",
+            args,
+        );
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-dioxus-calibration" {
+        return memory_evidence::ui_calibration_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-ui-timing-bound" {
+        return memory_evidence::ui_timing_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-cuda-supervisor" {
+        return memory_evidence::cuda_supervisor_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-qualification-scores" {
+        return memory_evidence::quality_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-campaign-scores" {
+        return memory_evidence::campaign_scores_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-quota-calibration" {
+        return ownership::lab_traffic::calibration::calibration_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-quota-calibration" {
+        return ownership::lab_traffic::calibration::review_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-provider-quota" {
+        return ownership::lab_traffic::review::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-collect-qualification-quota" {
+        return memory_evidence::collect_quota_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-ui-presentation" {
+        return memory_evidence::presentation_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-campaign-wire-plan" {
+        return memory_evidence::wire_plan_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-campaign-pairs" {
+        return memory_evidence::pairs_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-archive-verify" {
+        return memory_archive::verify_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-archive-create" {
+        return memory_archive::create_cli(args);
     }
     if first == "profile-migration" {
         return profile_migration::cli(args);
@@ -296,6 +505,8 @@ async fn main() -> io::Result<()> {
                     | "--cache-stop"
                     | "--cache-reconcile"
                     | "--cache-fragment-check"
+                    | "--cache-campaign-readiness"
+                    | "--cache-ui-qualification-readiness"
             )
         ) {
             return http::pair::command(&path, &mode, args.collect());
@@ -321,6 +532,34 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-preflight"
                     | "--memory-short-observe"
                     | "--memory-short-result"
+                    | "--memory-short-phone-status"
+                    | "--memory-short-phone-qualify"
+                    | "--memory-short-ui-stop-observe"
+                    | "--memory-ui-qualification-consent"
+                    | "--memory-ui-qualification-run"
+                    | "--memory-ui-qualification-owned"
+                    | "--memory-ui-qualification-result"
+                    | "--memory-ui-qualification-preflight"
+                    | "--memory-ui-qualification-phone-status"
+                    | "--memory-ui-qualification-phone-prepare"
+                    | "--memory-ui-qualification-phone-refresh"
+                    | "--memory-ui-qualification-observation-request"
+                    | "--memory-ui-qualification-observe"
+                    | "--memory-ui-qualification-observe-window"
+                    | "--memory-ui-qualification-review-readiness"
+                    | "--memory-campaign-consent"
+                    | "--memory-campaign-run"
+                    | "--memory-campaign-owned"
+                    | "--memory-campaign-preflight"
+                    | "--memory-campaign-observe"
+                    | "--memory-campaign-result"
+                    | "--memory-campaign-readiness"
+                    | "--memory-campaign-observation-request"
+                    | "--memory-campaign-assemble-readiness"
+                    | "--memory-campaign-phone-prepare"
+                    | "--memory-campaign-phone-status"
+                    | "--memory-campaign-phone-start"
+                    | "--memory-campaign-phone-refresh"
                     | "--fragment-consent"
                     | "--fragment-check"
                     | "--fragment-receive"

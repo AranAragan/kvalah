@@ -61,18 +61,5 @@ fn real_fragment_retry_and_corruption() {
     let dir = PathBuf::from(std::env::var_os("MT_TEST_DIR").unwrap());
     let data = read_limited(&dir.join("row.fp16"), LEN as u64).unwrap();
     let id = hash(&data);
-    let root = dir.join("cache");
-    assert!(!root.exists());
-    let mut store = Store::open(root.clone()).unwrap();
-    assert!(store.get(&id).unwrap().is_none());
-    assert!(store.put(&id, &data).unwrap());
-    let mut reopened = Store::open(root.clone()).unwrap();
-    assert!(!reopened.put(&id, &data).unwrap());
-    assert_eq!(reopened.count, 1);
-    assert_eq!(reopened.get(&id).unwrap().unwrap(), data);
-    let mut damaged = data.clone();
-    damaged[99] ^= 1;
-    assert!(reopened.put(&id, &damaged).is_err());
-    fs::write(root.join(hex(&id)), damaged).unwrap();
-    assert!(reopened.get(&id).is_err());
+    fixture_replay::replay(&dir.join("cache"), &id, &data).unwrap();
 }

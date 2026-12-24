@@ -21,6 +21,11 @@ impl Directory {
     pub fn open_file(&self, name: &str) -> Result<std::fs::File> {
         files::regular(&self.0, member(name)?)
     }
+    /// Open a new file for an owned, live stream. An existing member is never opened.
+    pub fn create_stream(&self, name: &str) -> Result<std::fs::File> {
+        files::create_file(&self.0, member(name)?)
+    }
+
     pub fn lock_file(&self, name: &str) -> Result<std::fs::File> {
         let name = member(name)?;
         match files::create_file(&self.0, name) {

@@ -2,46 +2,140 @@ use kvalah_python::{Config, Supervisor};
 use serde_json::json;
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
 
+const DESCENDANT: &str = r#"
+import json,os,subprocess,time
+def note(stage):
+    with open("descendant-progress.log","a",encoding="utf-8") as log:
+        print(time.monotonic_ns(),stage,file=log)
+request=json.loads(input())
+note("request received")
+with open("grandchild-fixture.json",encoding="utf-8") as config:
+    fixture=json.load(config)
+env=os.environ.copy()
+env["KVALAH_RUST02_DESCENDANT_FIXTURE"]="1"
+child=subprocess.Popen([fixture,"--ignored","--exact",
+    "owned_process_grandchild_fixture","--nocapture"],
+    env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,text=True)
+note("grandchild spawned")
+expected=f"kvalah-job-ready:{child.pid}"
+for line in child.stdout:
+    if line.strip()==expected:
+        break
+else:
+    raise RuntimeError(f"test grandchild exited before its PID acknowledgement: {child.wait()}")
+if child.poll() is not None:
+    raise RuntimeError("test grandchild exited after its PID acknowledgement")
+child.stdout.close()
+note("grandchild acknowledged")
+print(json.dumps({"id":request["id"],"type":"result","data":child.pid}),flush=True)
+time.sleep(60)
+"#;
+
+fn descendant_fixture() -> (tempfile::TempDir, Config) {
+    let (tmp, config) = fixture(DESCENDANT);
+    let program = serde_json::to_vec(&std::env::current_exe().unwrap()).unwrap();
+    fs::write(config.python_root.join("grandchild-fixture.json"), program).unwrap();
+    (tmp, config)
+}
+
+fn descendant_progress(root: &Path) -> String {
+    fs::read_to_string(root.join("descendant-progress.log")).unwrap_or_default()
+}
+
+#[test]
+#[ignore = "grandchild launched only by the process containment fixtures"]
+fn owned_process_grandchild_fixture() {
+    if std::env::var_os("KVALAH_RUST02_DESCENDANT_FIXTURE").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    // The test harness may have written its own prefix on the current line.
+    println!("\nkvalah-job-ready:{}", std::process::id());
+    std::io::stdout().flush().unwrap();
+    let stop = Path::new("after-stop");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !stop.is_file() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if stop.is_file() {
+        fs::write("leaked", "bad").unwrap();
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn abrupt_parent_is_reaped_by_windows_job() {
-    use std::process::Stdio;
     if let Some(root) = std::env::var_os("KVALAH_RUST02_CRASH_FIXTURE") {
-        let owner = Supervisor::spawn(Config::new(python(), root.into())).unwrap();
+        let root = PathBuf::from(root);
+        let mut config = Config::new(python(), root.clone());
+        config.test_backend = true;
+        let owner = spawn_ready_fixture(config);
+        let ready = owner.call("probe", json!({}), WAIT);
+        if let Err(error) = ready {
+            let cleanup = owner.shutdown(Duration::ZERO);
+            panic!(
+                "abrupt fixture readiness: {error}; cleanup: {cleanup:?}; stderr: {:?}; progress: {}",
+                owner.take_logs(),
+                descendant_progress(&root)
+            );
+        }
+        let pid = ready.unwrap().as_u64().expect("positive child PID");
+        assert!(pid > 0);
+        fs::write(root.join("ready.tmp"), pid.to_string()).unwrap();
+        fs::rename(root.join("ready.tmp"), root.join("ready")).unwrap();
+        // Returning from this fixture would allow the supervisor's normal Drop path.
         thread::sleep(Duration::from_secs(20));
         drop(owner);
-        return;
+        panic!("supervisor fixture was not terminated by its parent");
     }
-    let (_tmp, cfg) = fixture(
-        r#"
-import sys,time,subprocess
-from pathlib import Path
-subprocess.Popen([sys.executable,"-c","import time;from pathlib import Path;time.sleep(1.2);Path('leaked').write_text('bad')"])
-Path('ready').write_text('yes')
-time.sleep(60)
-"#,
-    );
+    let (_tmp, cfg) = descendant_fixture();
     let root = cfg.python_root;
     let mut parent = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "abrupt_parent_is_reaped_by_windows_job"])
+        .args([
+            "--exact",
+            "abrupt_parent_is_reaped_by_windows_job",
+            "--nocapture",
+        ])
         .env("KVALAH_RUST02_CRASH_FIXTURE", &root)
-        .stdout(Stdio::null())
+        .env("KVALAH_RUST02_PYTHON", &cfg.python)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_file(&root.join("ready"));
-    parent.kill().unwrap();
-    parent.wait().unwrap();
-    thread::sleep(Duration::from_millis(1450));
-    assert!(!root.join("leaked").exists());
+    let deadline = Instant::now() + FIXTURE_STARTUP + 2 * WAIT;
+    let marker = root.join("ready");
+    while !marker.is_file() && Instant::now() < deadline && parent.try_wait().unwrap().is_none() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ready = marker.is_file();
+    let early_exit = parent.try_wait().unwrap();
+    if early_exit.is_none() {
+        parent.kill().unwrap();
+    }
+    let outcome = parent.wait_with_output().unwrap();
+    assert!(
+        ready && early_exit.is_none(),
+        "Windows crash fixture readiness: ready={ready}; module_entered={}; early_exit={early_exit:?}; stderr: {}; progress: {}",
+        root.join(FIXTURE_READY).is_dir(),
+        String::from_utf8_lossy(&outcome.stderr),
+        descendant_progress(&root)
+    );
+    assert_descendant_reaped(&root, Duration::from_millis(1450));
 }
+
 const WAIT: Duration = Duration::from_secs(5);
+const FIXTURE_STARTUP: Duration = Duration::from_secs(10);
+const FIXTURE_READY: &str = "python-fixture-entered";
+
 fn python() -> PathBuf {
     if let Some(p) = std::env::var_os("KVALAH_RUST02_PYTHON") {
         return p.into();
@@ -76,17 +170,66 @@ fn fixture(script: &str) -> (tempfile::TempDir, Config) {
     let pkg = tmp.path().join("проверка").join("kvalah_compute");
     fs::create_dir_all(&pkg).unwrap();
     fs::write(pkg.join("__init__.py"), "").unwrap();
-    fs::write(pkg.join("sidecar.py"), script).unwrap();
+    fs::write(
+        pkg.join("sidecar.py"),
+        format!("import os as _fixture_os\n_fixture_os.mkdir({FIXTURE_READY:?})\n{script}"),
+    )
+    .unwrap();
     let mut config = Config::new(python(), pkg.parent().unwrap().into());
     config.test_backend = true;
     (tmp, config)
 }
-fn wait_file(path: &Path) {
+
+// Start the request clock only after the real interpreter enters the fixture.
+// This marker is local to the test and never enables or replaces a protocol reply.
+fn spawn_ready_fixture(config: Config) -> Supervisor {
+    let marker = config.python_root.join(FIXTURE_READY);
+    if marker.is_dir() {
+        fs::remove_dir(&marker).unwrap();
+    }
+    let started = Instant::now();
+    let sidecar = Supervisor::spawn(config).unwrap();
+    let spawned = started.elapsed();
+    let deadline = started + FIXTURE_STARTUP;
+    loop {
+        let elapsed = started.elapsed();
+        if marker.is_dir() && elapsed <= FIXTURE_STARTUP {
+            eprintln!(
+                "Python fixture PID {}: spawned {spawned:?}, entered module {elapsed:?}",
+                sidecar.pid()
+            );
+            return sidecar;
+        }
+        if Instant::now() >= deadline {
+            let cleanup = sidecar.shutdown(Duration::ZERO);
+            panic!(
+                "Python fixture module did not start: PID {}, spawned {spawned:?}, observed {elapsed:?}, cleanup: {cleanup:?}, stderr: {:?}",
+                sidecar.pid(),
+                sidecar.take_logs()
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(windows)]
+fn wait_file(path: &Path) -> bool {
     let start = Instant::now();
     while !path.is_file() && start.elapsed() < WAIT {
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(path.is_file());
+    path.is_file()
+}
+
+fn assert_descendant_reaped(root: &Path, within: Duration) {
+    let leaked = root.join("leaked");
+    assert!(!leaked.exists());
+    fs::write(root.join("after-stop"), "").unwrap();
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline && !leaked.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!leaked.exists(), "owned descendant survived termination");
 }
 
 #[test]
@@ -134,7 +277,7 @@ fn malformed_truncated_and_failed_output() {
         ("input();raise SystemExit(7)", "SIDECAR_EXIT"),
     ] {
         let (_tmp, cfg) = fixture(script);
-        let s = Supervisor::spawn(cfg).unwrap();
+        let s = spawn_ready_fixture(cfg);
         assert_eq!(s.call("probe", json!({}), WAIT).unwrap_err().code(), code);
         s.shutdown(Duration::ZERO).unwrap();
     }
@@ -169,7 +312,7 @@ for line in sys.stdin:
 "#,
     );
     for round in 0..8 {
-        let s = Supervisor::spawn(cfg.clone()).unwrap();
+        let s = spawn_ready_fixture(cfg.clone());
         s.call("probe", json!({"backend":"mock"}), WAIT).unwrap();
         for _ in 0..13 {
             assert_eq!(
@@ -292,7 +435,7 @@ for x in [{"type":"result","id":"unknown","data":99},{"type":"progress","id":a["
 input()
 "#,
     );
-    let cmd = Supervisor::spawn(cfg).unwrap();
+    let cmd = spawn_ready_fixture(cfg);
     let a = cmd.begin("probe", json!({})).unwrap();
     let b = cmd.begin("probe", json!({})).unwrap();
     assert_eq!(b.wait(WAIT).unwrap(), 2);
@@ -346,26 +489,34 @@ fn bounded_queue_timeout_cancellation_shutdown() {
 }
 #[test]
 fn descendants_and_unrelated_processes() {
-    // A delayed file is an observable consequence of a surviving grandchild. Keep
-    // the handle of the unrelated process to positively establish that it survives.
-    let script = r#"
-from pathlib import Path
-import subprocess,sys,time
-child = "from pathlib import Path;import time;time.sleep(0.8);Path('leaked').write_text('bad')"
-subprocess.Popen([sys.executable,"-c",child])
-Path("ready").write_text("ok")
-time.sleep(60)
-"#;
-    let (_tmp, cfg) = fixture(script);
+    let (_tmp, cfg) = descendant_fixture();
     let root = cfg.python_root.clone();
-    let unrelated = Command::new(&cfg.python)
-        .args(["-c", "import time;time.sleep(0.3)"])
+    let python = cfg.python.clone();
+    let s = spawn_ready_fixture(cfg);
+    let mut unrelated = Command::new(python)
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            "import sys; assert sys.stdin.readline().strip() == 'continue'",
+        ])
+        .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    let s = Supervisor::spawn(cfg).unwrap();
-    wait_file(&root.join("ready"));
-    s.shutdown(Duration::from_millis(10)).unwrap();
-    assert!(unrelated.wait_with_output().unwrap().status.success());
-    thread::sleep(Duration::from_millis(950));
-    assert!(!root.join("leaked").exists());
+    let ready = s.call("probe", json!({}), WAIT);
+    let stopped = s.shutdown(Duration::from_millis(10));
+    let unrelated_ack = unrelated.stdin.take().unwrap().write_all(b"continue\n");
+    let unrelated_exit = unrelated.wait_with_output().unwrap().status;
+    let pid = ready.unwrap_or_else(|e| {
+        panic!(
+            "Descendant readiness: {e}; cleanup: {stopped:?}; stderr: {:?}; progress: {}",
+            s.take_logs(),
+            descendant_progress(&root)
+        )
+    });
+    assert!(pid.as_u64().is_some_and(|value| value > 0));
+    stopped.unwrap();
+    unrelated_ack.unwrap();
+    assert!(unrelated_exit.success());
+    assert_descendant_reaped(&root, Duration::from_millis(950));
 }

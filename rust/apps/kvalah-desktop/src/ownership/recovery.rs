@@ -147,6 +147,10 @@ fn settle(dir: &Domain, f: &mut Fence) -> io::Result<()> {
 }
 
 pub(super) fn resume(dir: &Domain, f: &mut Fence) -> io::Result<()> {
+    resume_after_settlement(dir, f, || {})
+}
+
+fn resume_after_settlement(dir: &Domain, f: &mut Fence, settled: impl FnOnce()) -> io::Result<()> {
     let Some(op) = f.recovery.as_ref() else {
         return Ok(());
     };
@@ -161,6 +165,7 @@ pub(super) fn resume(dir: &Domain, f: &mut Fence) -> io::Result<()> {
         Phase::Reconciled | Phase::Settled => {}
     }
     settle(dir, f)?;
+    settled();
     f.recovered_generation = Some(f.generation);
     f.worker_lanes = None;
     f.recovery = None;
@@ -246,8 +251,17 @@ pub(crate) mod windows {
 
     pub(crate) fn supervise_with_recovery(
         path: &Path,
+        cmd: Command,
+        reconcile: impl FnOnce(&Directory, u64, Option<Duration>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        supervise_with_observations(path, cmd, reconcile, |_, _, _, _| {})
+    }
+
+    pub(crate) fn supervise_with_observations(
+        path: &Path,
         mut cmd: Command,
         reconcile: impl FnOnce(&Directory, u64, Option<Duration>) -> io::Result<()>,
+        mut observe: impl FnMut(&'static str, u32, Option<u64>, Option<bool>),
     ) -> io::Result<bool> {
         let supervisor = (std::process::id(), current_process_birth()?);
         let session = nonce()?;
@@ -265,8 +279,10 @@ pub(crate) mod windows {
             }
             std::thread::sleep(Duration::from_millis(40));
         };
+        observe("terminal", tree.root.0, None, Some(exit.success()));
         let drained = child.drain_after_exit(Duration::from_secs(8))?;
         let job_lifetime = started.elapsed();
+        observe("quiescent", tree.root.0, None, None);
         let dir = Domain::open(Directory::open(path).map_err(io::Error::other)?)?;
         let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
         lock.try_lock().map_err(|_| invalid())?;
@@ -292,7 +308,11 @@ pub(crate) mod windows {
             f.recovery.as_mut().ok_or_else(invalid)?.crash_ms = Some(elapsed);
             transition(&dir, &mut f, Phase::Reconciled)?;
         }
-        resume(&dir, &mut f)?;
+        resume_after_settlement(&dir, &mut f, || {
+            observe("settled", tree.root.0, Some(generation), None);
+        })?;
+        drop(lock);
+        observe("release", tree.root.0, Some(generation), None);
         eprintln!(
             "{}",
             serde_json::json!({"event":"owned_worker_reconciled","generation":generation,

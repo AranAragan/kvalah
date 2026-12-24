@@ -16,7 +16,9 @@ pub mod credentials;
 mod filesystem;
 pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 #[cfg(windows)]
-pub use filesystem::{file_allocation, replace_with_shared_readers, volume_kind};
+pub use filesystem::{
+    file_allocation, replace_with_shared_readers, require_single_file_link, volume_kind,
+};
 mod activity;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod cpu_load;
@@ -26,10 +28,12 @@ pub use activity::background_thermal_ready;
 pub use activity::{HostActivity, Observation, game_supported, host_activity};
 pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]
+pub mod appcontainer;
+#[cfg(windows)]
 mod job_guard;
 #[cfg(windows)]
-pub use job_guard::{check_supervised_parent, current_process_birth};
-#[cfg(all(windows, debug_assertions))]
+pub use job_guard::{check_live_job_process, check_supervised_parent, current_process_birth};
+#[cfg(windows)]
 pub fn kernel_uptime_ms() -> u64 {
     // SAFETY: this read-only Windows API takes no arguments or buffers.
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
@@ -39,10 +43,14 @@ mod listener_identity;
 pub use listener_identity::windows_process_generation;
 pub use listener_identity::{ListenerProcess, local_connection, local_listener};
 mod usage;
+#[cfg(windows)]
+pub use usage::current_process_working_set;
 pub use usage::process_has_exited;
 pub use usage::{ProcessUsage, process_usage};
 #[cfg(unix)]
 mod python_guard;
+#[cfg(all(windows, feature = "qa-display"))]
+pub mod qa_display;
 #[cfg(windows)]
 pub mod windows_sensors;
 #[cfg(unix)]
@@ -81,9 +89,23 @@ pub struct OwnedProcess {
 
 impl OwnedProcess {
     pub fn spawn(command: Command) -> io::Result<Self> {
+        Self::spawn_with_limits(
+            command,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// Limit the owned Windows tree before its first instruction.
+    #[cfg(windows)]
+    pub fn spawn_with_cpu_cap(command: Command, cap: u8) -> io::Result<Self> {
+        Self::spawn_with_limits(command, Some(cap))
+    }
+
+    fn spawn_with_limits(command: Command, #[cfg(windows)] cap: Option<u8>) -> io::Result<Self> {
         let mut wrapped = CommandWrap::from(command);
         #[cfg(windows)]
-        let lifetime = job_guard::LifetimeJob::new()?;
+        let lifetime = job_guard::LifetimeJob::new(cap)?;
         #[cfg(windows)]
         wrapped
             .wrap(process_wrap::std::CreationFlags(

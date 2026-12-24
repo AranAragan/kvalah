@@ -1,11 +1,21 @@
 //! Measured TLS bytes for locally authorized MT01 transfers.
 //! An unresolved reservation is charged at its full upper bound.
 
-use super::budget;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
+use std::time::Instant;
 use std::{collections::BTreeMap, io};
+
+pub(crate) mod calibration;
+pub(crate) mod review;
+
+// Only the isolated calibration uses this ledger on other platforms.
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+mod host;
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) use host::*;
 
 const FILE: &str = "mt01-lab-traffic-v1.json";
 const LIMIT: usize = 65536;
@@ -17,7 +27,7 @@ struct Ledger {
     operations: BTreeMap<String, Charge>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Charge {
     reserved: u64,
@@ -41,6 +51,7 @@ impl Ledger {
         Ok(())
     }
 
+    #[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
     fn reserve(&mut self, id: &str, available: u64, request: u64) -> io::Result<u64> {
         if self.operations.contains_key(id) || request == 0 {
             return Err(denied());
@@ -108,7 +119,32 @@ impl Ledger {
     }
 }
 
-fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>) -> io::Result<T> {
+fn transaction_at<T>(
+    root: &Directory,
+    local_day: impl FnOnce() -> io::Result<u32>,
+    f: impl FnOnce(&mut Ledger) -> io::Result<T>,
+) -> io::Result<T> {
+    let (output, _) = transaction_recorded_at(root, local_day, false, f)?;
+    Ok(output)
+}
+
+/// Original bytes from the same lock and atomic commit used to apply a charge.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LedgerWrite {
+    pub day: u32,
+    pub pid: u32,
+    pub durable_elapsed_ns: u64,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+fn transaction_recorded_at<T>(
+    root: &Directory,
+    local_day: impl FnOnce() -> io::Result<u32>,
+    record: bool,
+    f: impl FnOnce(&mut Ledger) -> io::Result<T>,
+) -> io::Result<(T, Option<LedgerWrite>)> {
     let lock = root
         .lock_file(".compute-budget-lock")
         .map_err(io::Error::other)?;
@@ -119,68 +155,41 @@ fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
-    state.roll(budget::local_day(budget::now()?)?)?;
+    let day = local_day()?;
+    state.roll(day)?;
     let result = f(&mut state)?;
     let bytes = serde_json::to_vec(&state)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::other("MT01 traffic ledger capacity reached"));
     }
-    match old {
+    match old.as_deref() {
         Some(old) if old != bytes => root.replace(FILE, &bytes).map_err(io::Error::other)?,
         None => root.create(FILE, &bytes).map_err(io::Error::other)?,
         _ => {}
     }
-    Ok(result)
-}
-
-pub(crate) fn reserve(root: &Directory, id: &str, available: u64, request: u64) -> io::Result<u64> {
-    transaction(root, |book| book.reserve(id, available, request))
-}
-
-pub(crate) fn reserve_exact(
-    root: &Directory,
-    available: u64,
-    requests: &[(&str, u64)],
-) -> io::Result<()> {
-    transaction(root, |book| book.reserve_exact(available, requests))
-}
-
-/// Read the same locally dated budget used by the atomic reservation.
-pub(crate) fn check_available(
-    root: &Directory,
-    id: &str,
-    available: u64,
-    amount: u64,
-) -> io::Result<()> {
-    let lock = root
-        .lock_file(".compute-budget-lock")
-        .map_err(io::Error::other)?;
-    lock.lock()?;
-    let old = root.read(FILE, LIMIT as u64).map_err(io::Error::other)?;
-    let mut snapshot: Ledger = old
-        .as_deref()
-        .map(serde_json::from_slice)
-        .transpose()?
-        .unwrap_or_default();
-    snapshot.roll(budget::local_day(budget::now()?)?)?;
-    snapshot.reserve_exact(available, &[(id, amount)])
-}
-
-pub(crate) fn finish(root: &Directory, id: &str, actual: u64) -> io::Result<()> {
-    transaction(root, |book| book.finish(id, Some(actual)))
-}
-
-pub(crate) fn finish_uncertain(root: &Directory, id: &str) -> io::Result<()> {
-    transaction(root, |book| {
-        if book
-            .operations
-            .get(id)
-            .is_some_and(|state| state.settled.is_none())
-        {
-            book.finish(id, None)?;
-        }
-        Ok(())
-    })
+    // The clock is meaningful only within the producing process.
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    let observation = record
+        .then(|| -> io::Result<LedgerWrite> {
+            let durable_elapsed_ns = CLOCK
+                .get_or_init(Instant::now)
+                .elapsed()
+                .as_nanos()
+                .try_into()
+                .map_err(io::Error::other)?;
+            Ok(LedgerWrite {
+                day,
+                pid: std::process::id(),
+                durable_elapsed_ns,
+                before: old
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(io::Error::other)?,
+                after: String::from_utf8(bytes).map_err(io::Error::other)?,
+            })
+        })
+        .transpose()?;
+    Ok((result, observation))
 }
 
 #[cfg(test)]
@@ -263,6 +272,99 @@ mod tests {
         finish_uncertain(&open()?, "unfinished")?;
         finish_uncertain(&open()?, "unfinished")?;
         assert!(reserve(&open()?, "later", 6, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_wire_settlement_releases_the_persisted_bound_after_midnight() -> io::Result<()> {
+        const BOUND: u64 = 1_846_033;
+        const FIRST_DAY: u32 = 20_808;
+        let uncertain = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let book = Directory::open(uncertain.path()).map_err(io::Error::other)?;
+        transaction_at(
+            &book,
+            || Ok(FIRST_DAY),
+            |ledger| ledger.reserve_exact(BOUND, &[("unfinished", BOUND)]),
+        )?;
+        transaction_at(
+            &book,
+            || Ok(FIRST_DAY + 1),
+            |ledger| {
+                ledger.finish("unfinished", None)?;
+                assert_eq!(ledger.charged()?, BOUND);
+                assert!(ledger.finish("unfinished", Some(0)).is_err());
+                Ok(())
+            },
+        )?;
+
+        let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let open = || Directory::open(temp.path()).map_err(io::Error::other);
+        transaction_at(
+            &open()?,
+            || Ok(FIRST_DAY),
+            |book| book.reserve_exact(BOUND, &[("unopened", BOUND)]),
+        )?;
+        let competing = |book: &mut Ledger| book.reserve_exact(BOUND, &[("competing", 1)]);
+        assert!(transaction_at(&open()?, || Ok(FIRST_DAY + 1), competing).is_err());
+        assert!(transaction_at(&open()?, || Ok(FIRST_DAY - 1), competing).is_err());
+        let zero_wire = |book: &mut Ledger| book.finish("unopened", Some(0));
+        transaction_at(&open()?, || Ok(FIRST_DAY + 1), zero_wire)?;
+        transaction_at(&open()?, || Ok(FIRST_DAY + 1), zero_wire)?;
+        transaction_at(
+            &open()?,
+            || Ok(FIRST_DAY + 1),
+            |book| {
+                assert_eq!(book.charged()?, 0);
+                assert!(book.finish("unopened", Some(1)).is_err());
+                assert!(book.reserve_exact(BOUND, &[("unopened", BOUND)]).is_err());
+                book.reserve_exact(BOUND, &[("next", BOUND)])
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn records_the_atomic_before_and_after_bytes_across_day_and_restart() -> io::Result<()> {
+        let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let open = || Directory::open(temp.path()).map_err(io::Error::other);
+        let raw = |root: &Directory| root.read(FILE, LIMIT as u64).map_err(io::Error::other);
+        let root = open()?;
+        let (_, held) = transaction_recorded_at(
+            &root,
+            || Ok(7),
+            true,
+            |ledger| ledger.reserve_exact(10, &[("unopened", 10)]),
+        )?;
+        let held = held.ok_or_else(denied)?;
+        let before = raw(&root)?.ok_or_else(denied)?;
+        assert_eq!(held.day, 7);
+        assert!(held.before.is_none());
+        assert_eq!(held.after.as_bytes(), before);
+        drop(root);
+
+        let reopened = open()?;
+        assert!(
+            transaction_recorded_at(
+                &reopened,
+                || Ok(6),
+                true,
+                |ledger| ledger.finish("unopened", Some(0))
+            )
+            .is_err()
+        );
+        assert_eq!(raw(&reopened)?.as_deref(), Some(before.as_slice()));
+        let (_, settled) = transaction_recorded_at(
+            &reopened,
+            || Ok(8),
+            true,
+            |ledger| ledger.finish("unopened", Some(0)),
+        )?;
+        let settled = settled.ok_or_else(denied)?;
+        assert_eq!(settled.day, 8);
+        assert_eq!(settled.before.as_deref(), Some(held.after.as_str()));
+        assert_eq!(raw(&reopened)?.as_deref(), Some(settled.after.as_bytes()));
+        assert_eq!(settled.pid, held.pid);
+        assert!(settled.durable_elapsed_ns >= held.durable_elapsed_ns);
         Ok(())
     }
 }

@@ -17,7 +17,13 @@ sha2.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+caseless = "0.2.2"
+crc32fast = "1.5"
+plist = { version = "~1.10.3", default-features = false }
 proptest.workspace = true
+tempfile = "3.23"
+unicode-normalization = "0.1"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [lints]
 workspace = true

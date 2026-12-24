@@ -181,14 +181,16 @@ def run(folder, sid, executable, action, digest, cpu_pct):
               "capabilities": 0, "handles": 3, "cpu_pct": cpu_pct, "job_member_count": 1,
               "memory_limit_bytes": limits.memory[0], "action": action,
               "no_child_process_creation": True, "detached": True})
-        require(wait(process, 72_000 if action != "init" else 10_000) == 0, "bounded child exit")
+        exit_budget_ms = 72_000 if action != "init" else 10_000
+        deadline = time.monotonic() + exit_budget_ms / 1000
+        require(wait(process, exit_budget_ms) == 0, "bounded child exit")
         code = w.DWORD()
         require(get_exit(process, c.byref(code)), "child status")
-        final = snapshot(job)
-        require(final.total == 1 and final.active == 0, "own Job drained")
+        final, job_rechecks = wait_for_own_job_exit(job, deadline)
         drained = True
         emit({"appcontainer_terminal": True, "pid": child.pid, "exit": code.value,
-              "job_member_count": final.total, "job_active": final.active, "job_drained": True})
+              "job_member_count": final.total, "job_active": final.active, "job_drained": True,
+              "job_rechecks": job_rechecks})
         return code.value
     finally:
         if process and not drained:
@@ -204,6 +206,25 @@ def run(folder, sid, executable, action, digest, cpu_pct):
         if process:
             close(process)
         delete_attrs(attrs)
+
+
+def wait_for_own_job_exit(job, deadline):
+    # The root process handle can be signalled before Job accounting observes
+    # the same exit. Keep the original deadline and require an empty Job.
+    rechecks = 0
+    while True:
+        current = snapshot(job)
+        remaining = deadline - time.monotonic()
+        if current.total != 1 or current.active not in (0, 1) or remaining < 0:
+            emit({"appcontainer_job_unconfirmed": True, "job_member_count": current.total,
+                  "job_active": current.active, "job_rechecks": rechecks})
+            require(current.total == 1 and current.active in (0, 1), "own Job membership changed")
+            require(remaining >= 0, "own Job observation exceeded its deadline")
+        if current.active == 0:
+            return current, rechecks
+        require(remaining > 0, "own Job did not drain before its deadline")
+        time.sleep(min(0.01, remaining))
+        rechecks += 1
 
 
 def pin(path):

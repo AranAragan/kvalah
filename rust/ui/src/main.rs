@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod api;
+#[cfg(all(windows, feature = "mt013-ui-qa"))]
+mod mt013_qa;
 mod pairs;
 mod panels;
 mod recovery;
@@ -206,6 +208,11 @@ fn arguments() -> io::Result<Option<Options>> {
 }
 
 fn main() {
+    #[cfg(all(windows, feature = "mt013-ui-qa"))]
+    if let Err(error) = mt013_qa::launch_if_requested() {
+        eprintln!("{error}");
+        std::process::exit(3);
+    }
     let config = match arguments() {
         Ok(Some(config)) => config,
         Ok(None) => return,

@@ -10,11 +10,26 @@ The donor is [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/
 
 ## Reproduction boundaries
 
-Use a fresh private pilot root. The owner keeps a separate evidence pack containing the exact protocol, source and executable hashes, verification procedure and chronological attempt journal. Preserve previous generated outputs. In the isolated Python 3.12 lab environment verify model files and metadata with weights.py before preparing and hashing splits with prepare.py, then pack raw token sequences with tokens.py. coverage.py and check_rows.py perform structural checks only. check_inputs.py requires the prepared source and pilot root as its two arguments. Test labels are separate. score.py requires a frozen, independently trusted prediction lock and refuses incomplete cohorts.
+Use a fresh private pilot root. The owner keeps a separate evidence pack containing the exact protocol, source and executable hashes, verification procedure and chronological attempt journal. Preserve previous generated outputs. In the isolated Python 3.12 lab environment verify model files and metadata with weights.py before preparing and hashing splits with prepare.py, then pack raw token sequences with tokens.py. Use `kvalah-desktop --memory-pilot-inputs coverage <pilot-root> <new-report.json>` to verify the frozen token coverage and `kvalah-desktop --memory-pilot-inputs row-plan <pilot-root> <new-report.json>` to compare the selected donor rows byte for byte. Both commands check independently pinned inputs. The historical `check_inputs.py` reproducer takes the prepared source and pilot root as its two arguments. Use `kvalah-desktop --memory-pilot-score <pilot-root> <prediction-lock.json> <external-sha256> <new-report.json>` for the paired evaluation. The evaluator opens the separately pinned test labels after both prediction traces pass the frozen lock and cohort checks.
 
 From rust/, run cargo +1.89.0 test -p kvalah-memory-lab --locked --release. The ignored private fixture test expects a new MT_TEST_DIR containing only a validated 3072-byte FP16 row. Never add the row to source control. Test the Windows path with cargo +1.89.0 test -p kvalah-desktop --features memory-transfer-lab --locked --release and run without that feature too. Use the pinned NDK and Android target for the ARM64 release build. android/build-apk.ps1 consumes a new operator-private directory and a pinned MSI public identity. Keep the generated enrollment file and local signing material private. Only install an explicitly approved QA APK. The user must check both pins and start each phone session locally.
 
-Each phase requires separate opt-in on the enrolled physical host. The local authority binds memory.json and the lab certificate to the exact capability. Use the paired Windows supervisor with --memory-run via frames.mjs. Pass the approved executable path, isolated profile, binary hash and recipe hash. Use --memory-stop on that exact profile to revoke permission. Do not launch kernel.py or launch.py directly. Never clear an uncertain fence. Require terminal proof, an empty job, persisted budget and released ownership before the next phase.
+The APK build uses the Rust MT01 archive tool to assemble the unsigned APK
+and check the signed package against the staged byte digests. The Android SDK
+still performs alignment and signature verification. To review an existing
+private build directory offline, run the same Rust verifier.
+
+~~~text
+cargo +1.89.0 run --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example mt01_apk_archive -- verify <private-apk-build-dir>
+~~~
+
+For a protected short qualification, use the absolute Desktop executable and profile paths with
+`kvalah-desktop <profile> --memory-short-run --native-capture <desktop-sha256> <recipe-sha256> <route-sha256>`.
+The command uses the existing consent for that profile. It writes the native capture under the
+generation and returns the accepted receipt after Job drain and settlement. Repeating the pinned
+invocation for a consumed generation only reads its existing accepted receipt.
+
+Each phase requires separate opt-in on the enrolled physical host. The local authority binds memory.json and the lab certificate to the exact capability. For the original pilot, the historical paired Windows supervisor takes --memory-run via frames.mjs. Pass the approved executable path, isolated profile, binary hash and recipe hash. Use --memory-stop on that exact profile to revoke permission. Do not launch kernel.py or launch.py directly. Never clear an uncertain fence. Require terminal proof, an empty job, persisted budget and released ownership before the next phase.
 
 Only extract and fit accept the locked train row hashes. Only evaluation accepts validation or held-out input hashes. Offline donor extraction uses final question hidden states aligned by offsets, with one occurrence per training question and minimum support two. The frozen 28-layer donor keeps just the referenced BF16 input and output rows on CUDA. Cross-check the original bytes, then unload the donor and retire its sandbox. Fresh sandboxes run the matched and memory readers against the frozen 24-layer target. All local comparisons use the four scored tokens and the same answer positions. Report the full set of restored and lost answers and paired intervals. Joint scoring latency does not measure token streaming.
 
@@ -72,12 +87,15 @@ monotonic clock.
 
 After verifying the signed frames, artifact and resource ownership, archive the
 separate runner result, Stop request and reply, and cleanup proofs. Use
-`python -I -B outcome.py create FACTS OUTPUT` to publish a version 2 attempt
-record once. Use `python -I -B outcome.py verify RECORD` to recompute its
-verdict. A verifier must corroborate the facts with the primary evidence.
-For historical version 1 records, identify the producer before interpreting
-its `status` field. A stopped or refused experiment can pass its expected
-negative check without delivering a result.
+`kvalah-desktop --memory-attempt-outcome create FACTS OUTPUT` to publish a
+version 2 attempt record once. Use
+`kvalah-desktop --memory-attempt-outcome verify RECORD` to recompute its
+verdict. Corroborate the facts with the primary evidence. For version 1
+records use `--memory-attempt-outcome legacy ENDED LAST_FRAME PRODUCER`.
+The producer is `cycle-stop`, `observer-runner` or `unknown`. Only a
+confirmed producer assigns the historical `status` field to Stop or the
+runner. For an expected negative scenario, the work outcome and its verdict
+are reported separately.
 
 ## Short page bind, transition and configuration check
 
@@ -87,9 +105,53 @@ A verified fragment read is not a page, and a page file is not CUDA use. After t
 
 `score-short-four` has its own consent and a `short_prior` entry naming the generation and SHA-256 of an accepted `score-short` receipt. The authority verifies the predecessor, the reference, the current Desktop and both common peer identities. A delivery-only receipt cannot act as a predecessor. Current S21 readiness comes from the existing authorized ADB management server using the private host enrollment `mt012-s21-enrollment.json`. Desktop checks the registered phone and route, installed APK and native digests, service and process, display and keyguard before opening the product connection. The product session still verifies the independent mTLS identity. A locked or unknown observation closes admission.
 
-`node scripts/lab/memory-transfer/config-check.mjs MANIFEST` only reads that manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
+`score-short-cache-v1` qualifies the per-peer 512-row cache on the same frozen
+indices [1,2,3]. Use a freshly accepted `score-short` predecessor and distinct
+qualification grants at Desktop and each peer. A predecessor is consumed by
+one continuation. Each cache reference must identify an earlier signed read
+in the same peer session. The expected remote plan has 13 ROG, 15 Mac and
+12 S21 reads, plus one close per peer. The accepted receipt has its own format.
 
-Bounded preparation of `score-short` (1 row) and `score-short-four` (3 rows) keeps `launcher_denial` equal to `isolated_distributed_launcher_unavailable`. `FULL_RUN_ALLOWED` stays false. A 128-row packet and a 16-run series are refused by that same denial. A successful short portion does not remove it.
+`kvalah-desktop --memory-stand-readiness MANIFEST` reads a stand manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
+
+Bounded preparation of `score-short` (1 row), `score-short-four` (3 rows) and
+`score-short-cache-v1` (3 rows) leaves `FULL_RUN_ALLOWED` false. The native
+campaign authority checks its independent approval and live observations
+before it can authorize a full run.
+
+Run `kvalah-desktop --memory-evidence-inspect <evidence-dir>
+<independent-anchors.json> <authority-dir> [verifier-pin]` to list missing
+or invalid inputs in one pass.
+The independent anchors identify the commit, tree, Desktop, helper, peer
+certificate pins, peer binaries, APK, Android native image and Cargo.lock.
+Use `--memory-evidence-prepare` to write the exact static index once and print an unsigned request
+when all ten documents and three verified transcripts pass intake. The
+independent reviewer must replay the primary records before signing it.
+The verifier signs the schema 2 request with its own `issued_ms` and
+`expires_ms` UTC bounds inside the trusted verifier certificate validity.
+Each native execution grant must fit within that signed interval. The build
+document binds the approved identity of each storage peer to the active route.
+Use `--memory-evidence-verify` with the verifier pin obtained independently of the evidence to
+check the returned approval. The tool reports its checks without issuing
+consent or preparing a live session.
+
+## Private Memory Lab acceptance
+
+Run the four private replays locally on the same commit as the public checks.
+The operator supplies the original frozen fixture directory (`MT013_FIXTURE_DIR`),
+the selected rows (`MT013_QUALIFICATION_ROWS`), the archived traffic directory
+(`MT013_ARCHIVED_TRAFFIC_ROOT`) and the frozen reference (`MT013_REFERENCE_FILE`).
+Use a fresh disposable `MT_TEST_DIR` with a copy of the real `row.fp16` and no
+cache. The corruption test deliberately alters its own cache copy.
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked --release -p kvalah-memory-lab --lib -- --ignored
+```
+
+Require all four named private tests in the local log. Missing inputs are a
+failure of the private check. Public runners exercise the signed read and
+terminal verifier with an ephemeral test key. That test carries no physical
+credit. Keep the archive, reference, private fragments and keys off hosted runners.
 
 ## MT01.2 traffic and outcomes
 
@@ -112,5 +174,70 @@ journal and checks it before starting the native endpoint.
 
 The driver emits schema 2 outcomes. An independent verifier must assess the
 delivered result, quiescence and resource release. Treat the exit codes of the
-driver, the supervised executor and Stop separately. Use `python -I -B
-scripts/lab/memory-transfer/test_outcome.py` for the outcome regression.
+driver, the supervised executor and Stop separately. The Rust outcome tests
+cover the format and decision, and the Desktop CLI tests cover verification and
+exclusive publication. The Python implementation provides a historical oracle
+for differential checks.
+
+## Starting the enrolled S21 from the lab host
+
+Build the signed lab APK with both frozen read assets and its matching ARM64
+binary. Verify the package, the old signing certificate, native image and
+phone identity. Stage the new image digests in the private S21 enrollment
+before qualifying a new candidate. Keep old evidence and credentials out of Git.
+
+For a protected campaign, Desktop uses the registered Android SDK executable
+and the existing authorized ADB server. It checks the USB serial, device
+model, Wi-Fi address, installed images, keyguard and app identity against the
+private enrollment. The app requires its own local consent.
+
+Select **Автозапуск с MSI · 4 часа** and confirm **Разрешить серию** on
+the phone once. This optional window applies only to the pinned lab MSI
+and lives in the foreground application's process. It permits one read-only
+short check and at most 16 separately authorized MT01.3 sessions. Stop,
+failure, expiry or process death revokes the window. Opening the app,
+returning to it and submitting an intent do not give consent. Manual
+single-session and quota modes remain separate.
+
+The commands take the existing protected profile with a fresh 16-character
+lowercase hexadecimal run identifier in the admitted S21 route.
+The USB receiver is registered while the lab activity is visible and requires
+the sender to hold the system DUMP permission. The APK requests no such permission.
+
+1. After native consent and static verification, run
+   `kvalah-desktop <profile> --memory-campaign-phone-prepare`. Desktop derives
+   the scope, cache and expiry from the admitted profile. Android prepares a
+   signed observation without reserving traffic or opening its listener.
+2. Refresh the observation with `--memory-campaign-phone-refresh` when needed.
+   `--memory-campaign-phone-status` saves the original observation beside the
+   live `readiness-s21.json` input. Collect the other three observations in
+   parallel, then run `--memory-campaign-assemble-readiness`. The native
+   verifier checks the four signatures, scope, image identities, budgets and
+   the five-second freshness limit.
+3. From the protected profile run `--memory-campaign-phone-start`. Desktop
+   rechecks the grant and independent approval, records the one-time submission
+   and sends the signed proof directly over authorized USB. Android verifies
+   scope, generation, read grant, expiry and replay state before opening its
+   listener. Desktop confirms the exact listener without connecting to it.
+   `CAMPAIGN-PHONE-START-ISSUED.json` records the one-time submission before
+   it goes over USB. `CAMPAIGN-PHONE-LISTENER.json` is written only after a
+   timely listener observation. Submission and confirmation use the same
+   deadline. If the response arrives late, use status and recovery for that run.
+   The protected runner rechecks readiness before starting on MSI.
+4. Use `--memory-campaign-phone-status` after a lost response. A saved outcome
+   is returned for the same run and the native trace is checked against the
+   enrolled pin, read grant and reservation. A missing receipt leaves the
+   outcome unknown. Keep the one-time submission marker and use authority
+   recovery to reconcile the attempt.
+
+The separate **Автозапуск с MSI · одна проверка кэша** confirmation authorizes
+one [1,2,3] session with 12 pinned S21 reads and X through
+`--memory-short-phone-qualify`. The older `android/s21_control.py` and its
+tests are available for historical reproduction.
+
+USB manages the app only. Read results exclusively via Kvalah mTLS. A
+submitted command is not a transfer receipt. Verify successful terminal,
+usage and release independently. Keep all private observations local.
+Run `test_s21_control.py` on the host and `SeriesCheck` alongside
+`TrafficAccountCheck` on the JVM. Set `KVALAH_MT013_S21_COLD_ASSET` to the
+approved private cold asset for the exact native read-order test.

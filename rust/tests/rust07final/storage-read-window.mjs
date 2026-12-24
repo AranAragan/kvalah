@@ -16,18 +16,24 @@ const identity=testIdentity();
 const device=identity.device;
 const window=longPause?{grant_ms:18_000,lease_ms:30_000,job_ms:180_000}
   :{grant_ms:25_000,lease_ms:40_000,job_ms:270_000};
+const linkBitsPerSecond=64_000;
+const expectedPayloadBytesPerSecond=6560;
 const data=Buffer.alloc((longPause?256:1024)*1024,0x72);
 const file=path.join(scope,'synthetic.bin');
 const digest=createHash('sha256').update(data).digest('hex');
-const report={source:process.env.KVALAH_CANDIDATE_SHA??process.env.RUST01_CANDIDATE??null,rate_cap_bits_s:64_000,sha256:digest,
+const report={source:process.env.KVALAH_CANDIDATE_SHA??process.env.RUST01_CANDIDATE??null,rate_cap_bits_s:linkBitsPerSecond,sha256:digest,
   bytes:data.length,physical:false,window};
 let server,worker,job;
 
 try{
   await fs.writeFile(file,data);
   server=await lab(coordinator,path.join(scope,'coordinator'),{
-    identity:{...keys(),loopback_rate_bps:64_000},
+    // Keep the constrained link reproducible while testing durable ACK recovery.
+    // Adaptive control-delay feedback can lower the service rate to 1640 B/s.
+    identity:{...keys(),loopback_rate_bps:linkBitsPerSecond,loopback_fixed_rate:true},
   });
+  report.pacing_before=(await server.command({op:'storage_traffic'})).pacer;
+  assert.equal(report.pacing_before.rate_bytes_s,expectedPayloadBytesPerSecond);
   const {code}=await server.command({op:'pair',alias:'Storage GET window'});
   const config={...workerConfig(process.execPath),python:'',python_root:'',storage_opt_in:true};
   worker=await rustWorker(executable,profile,{
@@ -77,6 +83,7 @@ try{
   },'durable complete with lost ACK after Worker restart',window.job_ms);
   assert.equal(committed.status.artifact,digest);
   assert.equal(committed.status.layout,plan.layout);
+  assert.equal(committed.status.deadline,job.deadline);
   assert.ok(committed.status.generation>prefix.generation);
   const transfer=committed.sample.storage_delivery;
   for(const index of savedIndexes){
@@ -99,6 +106,9 @@ try{
   }
   assert.equal(replayed.storage_delivery.durable_bytes,data.length);
   assert.equal(replayed.charged_payload_bytes,committed.sample.charged_payload_bytes);
+  report.pacing_after=(await server.command({op:'storage_traffic'})).pacer;
+  assert.equal(report.pacing_after.rate_bytes_s,expectedPayloadBytesPerSecond);
+  assert.ok(report.pacing_after.released_bytes>=data.length);
   report.replayed_charge_bytes=replayed.charged_payload_bytes;
   report.reused=savedIndexes;
   report.assignment=committed.status;

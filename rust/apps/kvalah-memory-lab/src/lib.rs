@@ -1,18 +1,58 @@
 //! Isolated MT01 lab endpoint. This never accepts a path, prompt or program from the wire.
 #![forbid(unsafe_code)]
+#[cfg(target_os = "android")]
+mod android_campaign;
+pub mod android_control;
+mod android_quota;
+pub use android_quota::{QuotaAnchors, QuotaReview, verify_quota as verify_android_quota};
+pub mod android_wire;
+pub mod archived_quality;
+pub mod attempt_evidence;
+pub mod attempt_outcome;
+pub mod broker_evidence;
+pub mod campaign;
+pub mod campaign_evidence;
+pub mod campaign_pairs;
+pub mod campaign_readiness;
+pub mod ci_evidence;
+pub mod ci_topology;
+pub mod cuda_evidence;
+mod fixture_replay;
+pub use fixture_replay::verify as verify_fragment_fixture;
 mod fragment;
+pub mod git_ancestry;
+pub mod host_quota;
 mod identity;
+pub mod isolation_chain;
+pub mod native_parity;
+pub mod offload_accounting;
+pub mod offload_routing;
+pub mod pilot_inputs;
+pub mod pilot_score;
+pub mod receiver_evidence;
+pub mod registered_storage;
 #[cfg(windows)]
 mod short_broker;
-pub use fragment::{ReadGrant, ReadSequence, SingleFragment};
+pub mod stop_evidence;
+pub use fragment::{
+    CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment,
+    UiQualificationReads,
+};
 #[cfg(windows)]
-pub use short_broker::{BrokerRequest, PeerProof, verify_page_proof};
+pub use short_broker::{BROKER_FAILURE_FILE, BrokerRequest, PeerProof};
+mod signed_pages;
+pub use signed_pages::{CAMPAIGN_PROOF_LIMIT, SHORT_PROOF_LIMIT, verify_page_proof};
 pub mod short_campaign;
 pub mod short_pages;
+pub mod traffic_evidence;
+pub mod ui_evidence;
+pub mod ui_qualification;
 #[cfg(windows)]
-pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
+pub use fragment::FragmentReceiver;
+pub use fragment::ResponsePhase;
 use identity::Identity;
 use kvalah_transport::duplex::{Pair, WireQuota, poll_io};
+pub use receiver_evidence::{FragmentRead, verify_fragment_read};
 use ring::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
@@ -33,6 +73,7 @@ use std::time::{Duration, Instant};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 const LEN: usize = 1536 * 2;
+pub const FRAGMENT_BYTES: usize = LEN;
 const MAX_FILES: usize = 32768;
 const OPS: u32 = 65536;
 // Room for requests, replies, TLS records and the handshake on the bounded protocol.
@@ -421,6 +462,49 @@ mod client_stop_tests {
     }
 
     #[test]
+    fn response_progress_records_actual_boundaries_without_filling_missing_bytes() {
+        let mut progress_log = Vec::new();
+        let mut split = Cursor::new([1, 2]).chain(Cursor::new([3, 4]));
+        let actual = receive_observed::<4>(&mut split, |progress| {
+            progress_log.push(progress);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(actual, [1, 2, 3, 4]);
+        assert_eq!(
+            progress_log,
+            [ReceiveProgress::First(2), ReceiveProgress::Complete(4)]
+        );
+
+        for (input, expected) in [
+            (b"".as_slice(), vec![ReceiveProgress::Interrupted(0)]),
+            (
+                b"12".as_slice(),
+                vec![ReceiveProgress::First(2), ReceiveProgress::Interrupted(2)],
+            ),
+        ] {
+            progress_log.clear();
+            let error = receive_observed::<4>(&mut Cursor::new(input), |progress| {
+                progress_log.push(progress);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(progress_log, expected);
+        }
+    }
+
+    #[test]
+    fn response_progress_preserves_the_original_read_failure() {
+        let error = receive_observed::<2>(&mut Cursor::new(b""), |progress| {
+            assert_eq!(progress, ReceiveProgress::Interrupted(0));
+            Err(io::ErrorKind::BrokenPipe.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn local_eof_preserves_a_queued_final_command() {
         let (sender, commands) = mpsc::sync_channel(1);
         let stopping = AtomicBool::new(false);
@@ -430,6 +514,94 @@ mod client_stop_tests {
     }
 }
 
+struct FragmentObservation<'a> {
+    run: &'a str,
+    generation: &'a str,
+    started: Instant,
+}
+
+impl FragmentObservation<'_> {
+    fn record(&self, output: &mut impl Write, phase: &str, bytes: usize) -> io::Result<()> {
+        let at = u64::try_from(self.started.elapsed().as_nanos()).map_err(io::Error::other)?;
+        #[cfg(windows)]
+        let qpc = Some(kvalah_platform::appcontainer::monotonic_ns()?);
+        #[cfg(not(windows))]
+        let qpc: Option<u64> = None;
+        let record = json!({
+            "fragment_response_progress":phase,
+            "pid":std::process::id(),"run":self.run,"generation":self.generation,
+            "sequence":0,"elapsed_ns":at,"application_bytes":bytes,"qpc_ns":qpc,
+        });
+        writeln!(output, "{record}")
+            .and_then(|_| output.flush())
+            .map_err(io::Error::other)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveProgress {
+    First(usize),
+    Complete(usize),
+    Interrupted(usize),
+}
+
+fn receive_observed<const N: usize>(
+    reader: &mut impl Read,
+    mut observe: impl FnMut(ReceiveProgress) -> io::Result<()>,
+) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    let mut received = 0;
+    while received < N {
+        let error = match reader.read(&mut bytes[received..]) {
+            Ok(0) => io::ErrorKind::UnexpectedEof.into(),
+            Ok(count) => {
+                let first = received == 0;
+                received += count;
+                if first {
+                    observe(ReceiveProgress::First(received))?;
+                }
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => error,
+        };
+        // Preserve the transport error even if diagnostic output has closed.
+        let _ = observe(ReceiveProgress::Interrupted(received));
+        return Err(error);
+    }
+    observe(ReceiveProgress::Complete(received))?;
+    Ok(bytes)
+}
+
+fn observed_header(
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    observer: &FragmentObservation<'_>,
+) -> io::Result<[u8; 2]> {
+    receive_observed(reader, |progress| match progress {
+        ReceiveProgress::First(bytes) => observer.record(output, "reply_head_read", bytes),
+        ReceiveProgress::Interrupted(bytes) => {
+            observer.record(output, "reply_head_interrupted", bytes)
+        }
+        ReceiveProgress::Complete(_) => Ok(()),
+    })
+}
+
+fn observed_body(
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    observer: &FragmentObservation<'_>,
+) -> io::Result<[u8; LEN]> {
+    receive_observed(reader, |progress| {
+        let (phase, bytes) = match progress {
+            ReceiveProgress::First(bytes) => ("first_body_read", bytes),
+            ReceiveProgress::Interrupted(bytes) => ("reply_body_interrupted", bytes),
+            ReceiveProgress::Complete(bytes) => ("reply_frame_complete", bytes),
+        };
+        observer.record(output, phase, bytes)
+    })
+}
+
 fn client(
     mut link: StorageLink<'_, impl FnMut(StorageAction) -> io::Result<()>>,
     pin: &str,
@@ -437,8 +609,9 @@ fn client(
     mut received: Store,
     input: &Receiver<io::Result<String>>,
     output: &mut impl Write,
-    strict_read: bool,
+    isolation: Option<FragmentObservation<'_>>,
 ) -> io::Result<()> {
+    let strict_read = isolation.is_some();
     let n = u16::from_be_bytes(receive(&mut link)?) as usize;
     check((200..=1024).contains(&n))?;
     let mut cert = vec![0; n];
@@ -486,8 +659,17 @@ fn client(
         }
         link.write_all(&bytes)?;
         link.flush()?;
+        let observation = isolation.as_ref().filter(|_| first == 0 && op == "G");
+        if let Some(observed) = observation {
+            observed.record(output, "authenticated_request_flushed", 0)?;
+        }
         for (seq, q, id) in commands {
-            let [status, sig_len] = receive(&mut link).map_err(peer_io)?;
+            let observation = observation.filter(|_| seq == 0);
+            let [status, sig_len] = if let Some(observed) = observation {
+                observed_header(&mut link, output, observed).map_err(peer_io)?
+            } else {
+                receive(&mut link).map_err(peer_io)?
+            };
             check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
             let mut sig = vec![0; sig_len as usize];
             link.read_exact(&mut sig).map_err(peer_io)?;
@@ -506,7 +688,11 @@ fn client(
                     output.flush()?;
                     return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
                 }
-                let b = receive::<LEN>(&mut link).map_err(peer_io)?;
+                let b = if let Some(observed) = observation {
+                    observed_body(&mut link, output, observed).map_err(peer_io)?
+                } else {
+                    receive::<LEN>(&mut link).map_err(peer_io)?
+                };
                 (link.guard)(StorageAction::Read)?;
                 vector(&b, id)?;
                 if received.put(id, &b)? {
@@ -544,6 +730,30 @@ pub fn storage(
     admission: (Arc<WireQuota>, Option<&ReadGrant>),
     guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
 ) -> io::Result<()> {
+    storage_observed(
+        endpoint,
+        peer,
+        rendezvous,
+        pin,
+        protocol,
+        admission,
+        (guard, |_| {}),
+    )
+}
+
+/// Reports the binding after successful mTLS exporter confirmation and before any G or X.
+pub fn storage_observed(
+    endpoint: SocketAddrV4,
+    peer: Ipv4Addr,
+    rendezvous: bool,
+    pin: &str,
+    protocol: &str,
+    admission: (Arc<WireQuota>, Option<&ReadGrant>),
+    (guard, observed): (
+        &mut impl FnMut(StorageAction) -> io::Result<()>,
+        impl FnOnce(String),
+    ),
+) -> io::Result<()> {
     let (quota, fragment) = admission;
     guard(StorageAction::Setup)?;
     let context = parse_id(protocol)?;
@@ -569,6 +779,7 @@ pub fn storage(
         pin,
         (&mut || guard(StorageAction::Setup), quota),
     )?;
+    observed(hex(&pair.binding()));
     serve(
         StorageLink {
             pair,
@@ -707,6 +918,44 @@ mod android_stop_tests {
 
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [flag, fixture, expected, cache] = args.as_slice()
+        && flag == "verify-fragment-fixture"
+    {
+        return fixture_replay::command(Path::new(fixture), expected, Path::new(cache));
+    }
+    if args.as_slice() == ["android-quota-account"] {
+        return android_quota::command();
+    }
+    #[cfg(target_os = "android")]
+    {
+        use android_campaign::Purpose::{Campaign, UiQualification};
+        match args.as_slice() {
+            [flag, generation, observed_ms, remaining] if flag == "campaign-mobile-ready" => {
+                return android_campaign::ready(Campaign, generation, observed_ms, remaining);
+            }
+            [flag, generation, observed_ms, remaining] if flag == "ui-mobile-ready" => {
+                return android_campaign::ready(
+                    UiQualification,
+                    generation,
+                    observed_ms,
+                    remaining,
+                );
+            }
+            [flag, pin, limit] if flag == "campaign-mobile-check" || flag == "ui-mobile-check" => {
+                let purpose = if flag == "ui-mobile-check" {
+                    UiQualification
+                } else {
+                    Campaign
+                };
+                return android_campaign::check_start(
+                    purpose,
+                    pin,
+                    limit.parse().map_err(|_| bad())?,
+                );
+            }
+            _ => {}
+        }
+    }
     #[cfg(windows)]
     if args.as_slice() == ["assemble-short"] {
         return short_broker::assemble_short();
@@ -735,7 +984,13 @@ pub fn cli() -> io::Result<()> {
     let context = parse_id(root)?;
     let me = Identity::load(false)?;
     let worker = match mode.as_str() {
-        "serve" if cfg!(target_os = "android") => {
+        "serve"
+        | "serve-campaign"
+        | "serve-short-read"
+        | "serve-cache-qualification"
+        | "serve-ui-qualification"
+            if cfg!(target_os = "android") =>
+        {
             Some(peer.parse::<Ipv4Addr>().map_err(|_| bad())?)
         }
         "pull" if !cfg!(target_os = "android") && peer == "-" => None,
@@ -775,7 +1030,9 @@ pub fn cli() -> io::Result<()> {
             }
         }
     });
-    if worker.is_some() {
+    if let Some(worker) = worker {
+        #[cfg(target_os = "android")]
+        let trace = android_campaign::WireTrace::start()?;
         let store = Store::open("fragments".into())?;
         let [limit] = tail else {
             return Err(bad());
@@ -783,12 +1040,87 @@ pub fn cli() -> io::Result<()> {
         let maximum: u64 = limit.parse().map_err(|_| bad())?;
         check(maximum <= STORAGE_WIRE_WINDOW)?;
         let quota = WireQuota::new(maximum)?;
+        #[cfg(target_os = "android")]
+        let (prepared, fresh_start) =
+            if matches!(mode.as_str(), "serve-campaign" | "serve-ui-qualification") {
+                let purpose = if mode == "serve-campaign" {
+                    android_campaign::Purpose::Campaign
+                } else {
+                    android_campaign::Purpose::UiQualification
+                };
+                let (grant, times) = android_campaign::consume(purpose, pin, maximum)?;
+                (Some((grant, times.execution_until)), Some(times))
+            } else if mode == "serve-short-read" {
+                let raw = read_limited(Path::new("mt013-short-reads.json"), 2048)?;
+                let grant = fragment::phone_short_grant(&raw, maximum)?;
+                (
+                    Some((grant, Instant::now() + Duration::from_secs(900))),
+                    None,
+                )
+            } else if mode == "serve-cache-qualification" {
+                let raw = read_limited(Path::new("mt013-cache-qualification.json"), 2048)?;
+                let grant = fragment::phone_cache_qualification(&raw, maximum)?;
+                let mut used = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(format!("mt013-cache-qualification-used-{}", grant.run()))?;
+                used.write_all(grant.subject()?.as_bytes())?;
+                used.sync_all()?;
+                (
+                    Some((grant, Instant::now() + Duration::from_secs(900))),
+                    None,
+                )
+            } else {
+                (None, None)
+            };
+        #[cfg(not(target_os = "android"))]
+        let prepared: Option<(ReadGrant, Instant)> = None;
+        #[cfg(target_os = "android")]
+        let listening = std::cell::Cell::new(false);
         let result = (|| {
-            let mut ready = || android_transfer_open(&android_stop);
+            let mut ready = || {
+                #[cfg(target_os = "android")]
+                if let Some(times) = &fresh_start
+                    && !listening.get()
+                {
+                    times.check_before_listen()?;
+                }
+                if prepared
+                    .as_ref()
+                    .is_some_and(|(_, expiry)| Instant::now() >= *expiry)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Android campaign consent expired",
+                    ));
+                }
+                android_transfer_open(&android_stop)
+            };
             ready()?;
-            let pair = Pair::open_bounded(
+            #[cfg(target_os = "android")]
+            let pair = Pair::accept_bounded_observed(
                 endpoint,
                 worker,
+                me.cert.clone(),
+                me.key.to_vec(),
+                pin,
+                (&mut ready, Arc::clone(&quota)),
+                &|event| {
+                    if matches!(
+                        event,
+                        kvalah_transport::duplex::DeliveryEvent::Stage("listening")
+                    ) {
+                        listening.set(true);
+                    }
+                    trace.observe(event);
+                },
+            )?;
+            #[cfg(target_os = "android")]
+            trace.bind(pair.binding());
+            #[cfg(not(target_os = "android"))]
+            let pair = Pair::open_bounded(
+                endpoint,
+                Some(worker),
                 false,
                 me.cert.clone(),
                 me.key.to_vec(),
@@ -804,13 +1136,19 @@ pub fn cli() -> io::Result<()> {
                 me,
                 context,
                 store,
-                None,
+                prepared.as_ref().map(|(grant, _)| grant),
             )
         })();
         let (rx, tx) = quota.traffic();
         println!("{}", json!({"wire_closed":true,"wire_rx":rx,"wire_tx":tx}));
         if android_stop.load(Ordering::Acquire) {
             println!("{}", json!({"native_stop":"local_stop"}));
+        }
+        #[cfg(target_os = "android")]
+        if let Some((grant, _)) = &prepared
+            && trace.finish(grant, maximum, rx, tx, &result).is_err()
+        {
+            println!("{}", json!({"native_wire_receipt_unavailable":true}));
         }
         result
     } else {
@@ -870,7 +1208,7 @@ pub fn cli() -> io::Result<()> {
                 Store::open(dest)?,
                 &input,
                 &mut io::stdout().lock(),
-                false,
+                None,
             )
         })();
         if let Some((quota, consent)) = ticket {

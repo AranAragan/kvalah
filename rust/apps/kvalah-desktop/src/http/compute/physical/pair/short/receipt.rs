@@ -1,12 +1,9 @@
 use super::*;
-use kvalah_memory_lab::short_campaign::ScoredRows;
+use kvalah_memory_lab::short_campaign::{
+    SCORE_REFERENCE as REFERENCE, ScoredRows, frozen_logits, frozen_score_reference, receipt_format,
+};
 use serde::Serialize;
 
-// The independently preserved local MT01 CUDA predictions for the frozen inputs.
-// Only the trusted Desktop reads this file from the host authority.
-const REFERENCE: &str = "78ef2d86ebda2309c8b18bd49e99feb9f41f9922b6ad9ea65b06d11ee1d40c9a";
-const OBSERVED: &str = "kvalah.mt012.short-observed/1";
-const ACCEPTED: &str = "kvalah.mt012.short-accepted/1";
 const MAX_RECEIPT: u64 = 32768;
 
 #[derive(Deserialize)]
@@ -40,7 +37,8 @@ pub(in super::super) fn binding(
     config: &str,
     session: &lab::Session,
 ) -> io::Result<Binding> {
-    let route_bytes = required(profile, "route.json")?;
+    let selection = Selection::parse(&recipe.packet.mode, recipe.packet.n)?;
+    let route_bytes = route_bytes(profile, selection)?;
     let route_pin = lab::digest(&route_bytes);
     let route: Route = serde_json::from_slice(&route_bytes)?;
     ensure(
@@ -61,7 +59,7 @@ pub(in super::super) fn binding(
         model: recipe.packet.files["model.safetensors"].clone(),
         memory: recipe.packet.files["memory.safetensors"].clone(),
         protocol: recipe.packet.protocol.clone(),
-        selection: Selection::parse(&recipe.packet.mode, recipe.packet.n)?,
+        selection,
         peers: route
             .peers
             .into_iter()
@@ -81,20 +79,35 @@ struct Receipt {
     accepted_at: Option<u64>,
 }
 
-fn name(stage: &str, generation: &str) -> io::Result<String> {
+fn name(selection: Selection, stage: &str, generation: &str) -> io::Result<String> {
     ensure(
         generation
             .parse::<u64>()
             .is_ok_and(|n| n > 0 && n.to_string() == generation),
         "invalid short receipt generation",
     )?;
-    Ok(format!("mt012-short-{stage}-{generation}.json"))
+    let prefix = match selection {
+        Selection::ScoreFour => "mt013-campaign",
+        Selection::ScoreUiQualificationV1 => "mt013-ui-qualification",
+        Selection::ScoreShortCacheV1 => "mt013-cache-qualification",
+        _ => "mt012-short",
+    };
+    Ok(format!("{prefix}-{stage}-{generation}.json"))
 }
 
-fn decode(raw: &[u8], format: &str) -> io::Result<Receipt> {
+fn receipt_limit(selection: Selection) -> u64 {
+    if selection.catalog_file().is_some() {
+        512 * 1024
+    } else {
+        MAX_RECEIPT
+    }
+}
+
+fn decode(raw: &[u8], selection: Selection, accepted: bool) -> io::Result<Receipt> {
     let receipt: Receipt = serde_json::from_slice(raw)?;
     ensure(
-        receipt.format == format
+        receipt.binding.selection == selection
+            && receipt.format == receipt_format(selection, accepted)
             && receipt.reference == REFERENCE
             && receipt.scored.rows.len() == receipt.binding.selection.indices().len()
             && receipt.scored.pid > 0
@@ -102,7 +115,7 @@ fn decode(raw: &[u8], format: &str) -> io::Result<Receipt> {
             && receipt.scored.terminal["steps"] == receipt.scored.rows.len()
             && receipt.scored.terminal["pid"] == receipt.scored.pid
             && receipt.scored.terminal["frozen"] == true
-            && (format == ACCEPTED) == receipt.accepted_at.is_some(),
+            && accepted == receipt.accepted_at.is_some(),
         "invalid short score receipt",
     )?;
     receipt.scored.verify_frames()?;
@@ -119,23 +132,11 @@ pub(super) fn references(
         .ok_or_else(|| {
             io::Error::other("independent short CUDA reference is absent from the host authority")
         })?;
-    ensure(
-        lab::digest(&raw) == REFERENCE,
-        "independent short CUDA reference digest",
-    )?;
-    let frozen: Value = serde_json::from_slice(&raw)?;
+    let frozen = frozen_score_reference(&raw)
+        .map_err(|_| io::Error::other("independent short CUDA reference digest"))?;
     plan.pages
         .iter()
-        .map(|page| {
-            let reference = &frozen[&page.row];
-            ensure(
-                reference["hits"] == page.positions.len(),
-                "short reference uses a different page plan",
-            )?;
-            Ok(serde_json::from_value(
-                reference["logits"]["score-local"].clone(),
-            )?)
-        })
+        .map(|page| frozen_logits(&frozen, &page.row, page.positions.len()))
         .collect()
 }
 
@@ -147,12 +148,15 @@ pub(super) fn require_prior(
     session: Option<&lab::Session>,
 ) -> io::Result<()> {
     let raw = authority
-        .read(&name("accepted", &prior.generation)?, MAX_RECEIPT)
+        .read(
+            &name(Selection::ScoreShort, "accepted", &prior.generation)?,
+            MAX_RECEIPT,
+        )
         .map_err(io::Error::other)?
         .ok_or_else(|| {
-            io::Error::other("score-short-four requires an accepted score-short calculation")
+            io::Error::other("short continuation requires an accepted score-short calculation")
         })?;
-    let record = decode(&raw, ACCEPTED)?;
+    let record = decode(&raw, Selection::ScoreShort, true)?;
     let previous = record.binding;
     ensure(
         lab::digest(&raw) == prior.sha256
@@ -178,7 +182,48 @@ pub(super) fn require_prior(
                         .is_some_and(|accepted| accepted <= current.issued)
             }),
         "accepted score-short receipt is not the predecessor of this grant",
+    )?;
+    check_prior_use(authority, prior, session)
+}
+
+fn prior_used(prior: &Prior) -> String {
+    format!("mt013-short-predecessor-used-{}.json", prior.generation)
+}
+
+fn check_prior_use(
+    authority: &Directory,
+    prior: &Prior,
+    session: Option<&lab::Session>,
+) -> io::Result<()> {
+    let saved = authority
+        .read(&prior_used(prior), 64)
+        .map_err(io::Error::other)?;
+    ensure(
+        saved.is_none_or(|entry| session.is_some_and(|active| entry == active.receipt.as_bytes())),
+        "score-short predecessor already spent by another grant",
     )
+}
+
+pub(super) fn consume_prior(
+    authority: &Directory,
+    prior: &Prior,
+    session: &lab::Session,
+) -> io::Result<()> {
+    match authority.create(&prior_used(prior), session.receipt.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let installed = authority
+                .read(&prior_used(prior), 64)
+                .map_err(io::Error::other)?;
+            match installed {
+                Some(entry) => ensure(
+                    entry == session.receipt.as_bytes(),
+                    "score-short predecessor already spent by another grant",
+                ),
+                None => Err(io::Error::other(error)),
+            }
+        }
+    }
 }
 
 pub(in super::super) fn write_scored(
@@ -187,10 +232,10 @@ pub(in super::super) fn write_scored(
     binding: Binding,
     scored: ScoredRows,
 ) -> io::Result<()> {
-    let seal = page_seal(profile)?;
-    let key = name("observed", &binding.generation)?;
+    let seal = page_seal(profile, binding.selection)?;
+    let key = name(binding.selection, "observed", &binding.generation)?;
     let receipt = Receipt {
-        format: OBSERVED.into(),
+        format: receipt_format(binding.selection, false).into(),
         binding,
         reference: REFERENCE.into(),
         page_seal: lab::digest(&seal),
@@ -198,12 +243,12 @@ pub(in super::super) fn write_scored(
         accepted_at: None,
     };
     authority
-        .create(&key, &serde_json::to_vec(&receipt)?)
+        .create(&key, &bounded_receipt(receipt)?)
         .map_err(io::Error::other)
 }
 
 fn current(profile: &Directory, binding: &Binding, record: &Receipt) -> io::Result<()> {
-    let seal = page_seal(profile)?;
+    let seal = page_seal(profile, binding.selection)?;
     ensure(
         &record.binding == binding
             && record.page_seal == lab::digest(&seal)
@@ -213,11 +258,67 @@ fn current(profile: &Directory, binding: &Binding, record: &Receipt) -> io::Resu
     )
 }
 
-fn page_seal(profile: &Directory) -> io::Result<Vec<u8>> {
+fn page_seal(profile: &Directory, selection: Selection) -> io::Result<Vec<u8>> {
     profile
-        .read("short-pages-sealed.json", MAX_PROOF)
+        .read(
+            "short-pages-sealed.json",
+            if selection.catalog_file().is_some() {
+                CAMPAIGN_PROOF_LIMIT
+            } else {
+                MAX_PROOF
+            },
+        )
         .map_err(io::Error::other)?
         .ok_or_else(invalid)
+}
+
+fn bounded_receipt(receipt: Receipt) -> io::Result<Vec<u8>> {
+    let raw = serde_json::to_vec(&receipt)?;
+    ensure(
+        raw.len() as u64 <= receipt_limit(receipt.binding.selection),
+        "protected receipt exceeds its read bound",
+    )?;
+    Ok(raw)
+}
+
+fn capture_accepted(profile: &Directory, binding: &Binding, raw: &[u8]) -> io::Result<()> {
+    use crate::memory_evidence::CAPTURE_ACCEPTED_RECEIPT;
+
+    let capture = profile
+        .child(&super::capture::directory_name(&binding.generation), false)
+        .map_err(io::Error::other)?;
+    let request = capture
+        .read("LAUNCH-REQUEST.json", 8192)
+        .map_err(io::Error::other)?
+        .ok_or_else(invalid)?;
+    let request: Value = serde_json::from_slice(&request)?;
+    ensure(
+        request["event"] == "protected_launch_requested"
+            && request["binding"] == serde_json::to_value(binding)?,
+        "accepted receipt and native capture use different launch bindings",
+    )?;
+    let already_written = || -> io::Result<bool> {
+        match capture
+            .read(CAPTURE_ACCEPTED_RECEIPT, receipt_limit(binding.selection))
+            .map_err(io::Error::other)?
+        {
+            None => Ok(false),
+            Some(bytes) => {
+                ensure(
+                    bytes == raw,
+                    "native capture contains a conflicting accepted receipt",
+                )?;
+                Ok(true)
+            }
+        }
+    };
+    if !already_written()?
+        && let Err(error) = capture.create(CAPTURE_ACCEPTED_RECEIPT, raw)
+        && !already_written()?
+    {
+        return Err(io::Error::other(error));
+    }
+    Ok(())
 }
 
 /// Called by the outer supervisor after successful exit, Job drain and settlement.
@@ -225,43 +326,60 @@ pub(in super::super) fn publish(
     authority: &Directory,
     profile: &Directory,
     binding: &Binding,
-) -> io::Result<()> {
+    capture: bool,
+) -> io::Result<String> {
     let raw = authority
-        .read(&name("observed", &binding.generation)?, MAX_RECEIPT)
+        .read(
+            &name(binding.selection, "observed", &binding.generation)?,
+            receipt_limit(binding.selection),
+        )
         .map_err(io::Error::other)?
         .ok_or_else(invalid)?;
-    let mut record = decode(&raw, OBSERVED)?;
+    let mut record = decode(&raw, binding.selection, false)?;
     current(profile, binding, &record)?;
-    record.format = ACCEPTED.into();
+    record.format = receipt_format(binding.selection, true).into();
     record.accepted_at = Some(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs(),
     );
+    let session = record.scored.session.clone();
+    let accepted = bounded_receipt(record)?;
     authority
         .create(
-            &name("accepted", &binding.generation)?,
-            &serde_json::to_vec(&record)?,
+            &name(binding.selection, "accepted", &binding.generation)?,
+            &accepted,
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    if capture && let Err(error) = capture_accepted(profile, binding, &accepted) {
+        eprintln!("accepted CUDA receipt is durable, capture copy failed: {error}");
+    }
+    Ok(session)
 }
 
 pub(in super::super) fn replay(
     authority: &Directory,
     profile: &Directory,
     binding: &Binding,
+    capture: bool,
 ) -> io::Result<Option<Value>> {
     let Some(raw) = authority
-        .read(&name("accepted", &binding.generation)?, MAX_RECEIPT)
+        .read(
+            &name(binding.selection, "accepted", &binding.generation)?,
+            receipt_limit(binding.selection),
+        )
         .map_err(io::Error::other)?
     else {
         return Ok(None);
     };
-    let record = decode(&raw, ACCEPTED)?;
+    let record = decode(&raw, binding.selection, true)?;
     current(profile, binding, &record)?;
+    if capture {
+        capture_accepted(profile, binding, &raw)?;
+    }
     Ok(Some(json!({
-        "format": ACCEPTED,
+        "format": receipt_format(binding.selection,true),
         "generation": binding.generation,
         "sha256": lab::digest(&raw),
         "row_count": record.scored.rows.len(),
@@ -269,4 +387,101 @@ pub(in super::super) fn replay(
         "gpu_dispatched": false,
         "network_opened": false,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_receipt_is_exact_idempotent_and_bound_to_the_original_request() -> io::Result<()> {
+        use crate::memory_evidence::CAPTURE_ACCEPTED_RECEIPT;
+
+        let scratch = tempfile::tempdir()?;
+        let profile = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let binding = Binding {
+            generation: "17".into(),
+            profile: "profile".into(),
+            identity: "identity".into(),
+            consent: "consent".into(),
+            config: "config".into(),
+            route: "route".into(),
+            desktop: "desktop".into(),
+            input: "input".into(),
+            model: "model".into(),
+            memory: "memory".into(),
+            protocol: "protocol".into(),
+            selection: Selection::ScoreFour,
+            peers: BTreeMap::new(),
+        };
+        let name = super::super::capture::directory_name(&binding.generation);
+        profile.create_directory(&name).map_err(io::Error::other)?;
+        let capture = profile.child(&name, false).map_err(io::Error::other)?;
+        let durable = b"{\"original_receipt\":true}\n";
+        assert!(capture_accepted(&profile, &binding, durable).is_err());
+        let mut request = json!({"event":"protected_launch_requested","binding":binding});
+        let write_request = |request: &Value| -> io::Result<()> {
+            capture
+                .replace("LAUNCH-REQUEST.json", &serde_json::to_vec(request)?)
+                .map_err(io::Error::other)
+        };
+        let correct_route = request["binding"]["route"].clone();
+        request["binding"]["route"] = json!("foreign");
+        write_request(&request)?;
+        assert!(capture_accepted(&profile, &binding, durable).is_err());
+        assert!(
+            capture
+                .read(CAPTURE_ACCEPTED_RECEIPT, 512)
+                .map_err(io::Error::other)?
+                .is_none()
+        );
+
+        request["binding"]["route"] = correct_route;
+        write_request(&request)?;
+        capture_accepted(&profile, &binding, durable)?;
+        capture_accepted(&profile, &binding, durable)?;
+        assert!(capture_accepted(&profile, &binding, b"other receipt").is_err());
+        assert_eq!(
+            capture
+                .read(CAPTURE_ACCEPTED_RECEIPT, 512)
+                .map_err(io::Error::other)?
+                .as_deref(),
+            Some(durable.as_slice()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn predecessor_is_claimed_by_exactly_one_continuation() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let authority = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let prior = Prior {
+            generation: u64::MAX.to_string(),
+            sha256: lab::digest(b"accepted input"),
+        };
+        let first = lab::Session {
+            generation: 3,
+            expires: 600,
+            active: None,
+            issued: 300,
+            binding: lab::digest(b"profile"),
+            identity: lab::digest(b"enrolled"),
+            receipt: lab::digest(b"first"),
+            anchored: true,
+        };
+        check_prior_use(&authority, &prior, None)?;
+        consume_prior(&authority, &prior, &first)?;
+        let reopened = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        check_prior_use(&reopened, &prior, Some(&first))?;
+        consume_prior(&reopened, &prior, &first)?;
+        let second = lab::Session {
+            generation: 4,
+            receipt: lab::digest(b"second"),
+            ..first
+        };
+        assert!(check_prior_use(&reopened, &prior, None).is_err());
+        assert!(check_prior_use(&reopened, &prior, Some(&second)).is_err());
+        assert!(consume_prior(&reopened, &prior, &second).is_err());
+        Ok(())
+    }
 }

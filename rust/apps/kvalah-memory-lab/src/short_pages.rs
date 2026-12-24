@@ -1,5 +1,5 @@
-//! The four preselected MT01.2 inputs and their ordered content-addressed pages.
-use crate::{Hash, LEN, bad, check, hash, hex, parse_id, vector};
+//! Frozen MT01 inputs and their ordered content-addressed pages.
+use crate::{Hash, LEN, bad, campaign, check, hash, hex, parse_id, ui_qualification, vector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, io};
@@ -17,12 +17,24 @@ const PAGES: [&str; 4] = [
 ];
 const COUNTS: [usize; 4] = [7, 96, 7, 18];
 const READS: [[usize; 4]; 4] = [[2, 3, 2, 0], [9, 11, 10, 10], [3, 2, 1, 1], [6, 1, 4, 4]];
+const ALL: [usize; campaign::ROWS] = {
+    let mut indices = [0; campaign::ROWS];
+    let mut i = 0;
+    while i < indices.len() {
+        indices[i] = i;
+        i += 1;
+    }
+    indices
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Selection {
     ScoreShort,
     ScoreShortFour,
+    ScoreShortCacheV1,
+    ScoreUiQualificationV1,
+    ScoreFour,
 }
 
 impl Selection {
@@ -30,6 +42,9 @@ impl Selection {
         match (mode, rows) {
             ("score-short", 1) => Ok(Self::ScoreShort),
             ("score-short-four", 3) => Ok(Self::ScoreShortFour),
+            ("score-short-cache-v1", 3) => Ok(Self::ScoreShortCacheV1),
+            (ui_qualification::MODE, ui_qualification::COUNT) => Ok(Self::ScoreUiQualificationV1),
+            ("score-four", campaign::ROWS) => Ok(Self::ScoreFour),
             _ => Err(bad()),
         }
     }
@@ -37,24 +52,68 @@ impl Selection {
     pub fn input(self) -> &'static str {
         match self {
             Self::ScoreShort => ONE,
-            Self::ScoreShortFour => THREE,
+            Self::ScoreShortFour | Self::ScoreShortCacheV1 => THREE,
+            Self::ScoreUiQualificationV1 => ui_qualification::SUBSET,
+            Self::ScoreFour => FROZEN_ROWS,
         }
     }
 
     pub fn indices(self) -> &'static [usize] {
         match self {
             Self::ScoreShort => &[0],
-            Self::ScoreShortFour => &[1, 2, 3],
+            Self::ScoreShortFour | Self::ScoreShortCacheV1 => &[1, 2, 3],
+            Self::ScoreUiQualificationV1 => &ui_qualification::INDICES,
+            Self::ScoreFour => &ALL,
+        }
+    }
+
+    pub fn is_campaign(self) -> bool {
+        matches!(self, Self::ScoreFour)
+    }
+
+    pub fn catalog_file(self) -> Option<&'static str> {
+        match self {
+            Self::ScoreFour => Some(campaign::CATALOG_FILE),
+            Self::ScoreUiQualificationV1 => Some(ui_qualification::CATALOG_FILE),
+            _ => None,
+        }
+    }
+
+    pub fn cache(self, capacity: u32) -> io::Result<Option<campaign::Cache>> {
+        match (self, capacity) {
+            (Self::ScoreShort | Self::ScoreShortFour, 0) => Ok(None),
+            (Self::ScoreShortCacheV1, 512) => Ok(Some(campaign::Cache::Verified)),
+            (Self::ScoreUiQualificationV1, 0) => Ok(Some(campaign::Cache::Cold)),
+            (Self::ScoreFour, 0 | 512) => Ok(Some(campaign::Cache::try_from(capacity as u16)?)),
+            _ => Err(bad()),
+        }
+    }
+
+    pub fn input_limit(self) -> u64 {
+        if self.is_campaign() {
+            1024 * 1024
+        } else {
+            256 * 1024
         }
     }
 
     /// Pinned source index, page digest and fragment count for one ordinal.
     pub fn source_page(self, ordinal: usize) -> io::Result<(usize, &'static str, usize)> {
         let source_index = *self.indices().get(ordinal).ok_or_else(bad)?;
-        Ok((source_index, PAGES[source_index], COUNTS[source_index]))
+        let digest = *PAGES
+            .get(source_index)
+            .filter(|_| self.catalog_file().is_none())
+            .ok_or_else(bad)?;
+        Ok((source_index, digest, COUNTS[source_index]))
     }
 
-    pub fn authorize(self, frozen: &[u8], selected: &[u8], bank: &[u8]) -> io::Result<Plan> {
+    pub fn authorize(
+        self,
+        frozen: &[u8],
+        selected: &[u8],
+        bank: &[u8],
+        catalog: Option<&[u8]>,
+    ) -> io::Result<Plan> {
         check(hash(frozen) == parse_id(FROZEN_ROWS)?)?;
         let source: Vec<Value> = serde_json::from_slice(frozen)?;
         check(source.len() == 128)?;
@@ -65,7 +124,7 @@ impl Selection {
                 .zip(&rows)
                 .all(|(i, row)| &source[*i] == row),
         )?;
-        self.plan(selected, bank)
+        self.plan(selected, bank, catalog)
     }
 
     fn rows(self, selected: &[u8]) -> io::Result<Vec<Value>> {
@@ -77,8 +136,13 @@ impl Selection {
         Ok(rows)
     }
 
-    /// Derive the same pinned plan inside the consumer without exposing the full input.
-    pub fn plan(self, selected: &[u8], bank: &[u8]) -> io::Result<Plan> {
+    /// Derive the same pinned plan inside the consumer without exposing the source vectors.
+    pub fn plan(self, selected: &[u8], bank: &[u8], catalog: Option<&[u8]>) -> io::Result<Plan> {
+        let catalog = match (self.catalog_file().is_some(), catalog) {
+            (true, Some(raw)) => Some(campaign::catalog_for(self, raw)?),
+            (false, None) => None,
+            _ => return Err(bad()),
+        };
         check(hash(bank) == parse_id(BANK)?)?;
         let bank: Value = serde_json::from_slice(bank)?;
         check(bank["protocol"] == PROTOCOL)?;
@@ -88,7 +152,9 @@ impl Selection {
             .ok_or_else(bad)?;
         let context = parse_id(PROTOCOL)?;
         let mut pages = Vec::new();
-        for (&source_index, row) in self.indices().iter().zip(self.rows(selected)?) {
+        for (ordinal, (&source_index, row)) in
+            self.indices().iter().zip(self.rows(selected)?).enumerate()
+        {
             let groups: Vec<Vec<String>> = serde_json::from_value(row["query"].clone())?;
             check(groups.len() <= 192)?;
             let mut positions = Vec::new();
@@ -118,20 +184,34 @@ impl Selection {
                     object: object.into(),
                 });
             }
-            check(positions.len() == COUNTS[source_index])?;
+            let row = row["hash"].as_str().ok_or_else(bad)?;
+            let digest = if let Some(full) = &catalog {
+                let expected = &full[ordinal];
+                check(
+                    expected.source_index == source_index
+                        && expected.positions == positions.len()
+                        && expected.row == row,
+                )?;
+                &expected.sha256
+            } else {
+                check(positions.len() == COUNTS[source_index])?;
+                PAGES[source_index]
+            };
             let page = Page {
                 source_index,
-                row: row["hash"].as_str().ok_or_else(bad)?.into(),
-                digest: PAGES[source_index].into(),
+                row: row.into(),
+                digest: digest.into(),
                 positions,
             };
             parse_id(&page.row)?;
-            check(
-                Role::ALL
-                    .into_iter()
-                    .map(|role| page.ordered_reads(role).len())
-                    .eq(READS[source_index]),
-            )?;
+            if catalog.is_none() {
+                check(
+                    Role::ALL
+                        .into_iter()
+                        .map(|role| page.ordered_reads(role).len())
+                        .eq(READS[source_index]),
+                )?;
+            }
             pages.push(page);
         }
         Ok(Plan {
@@ -207,6 +287,109 @@ impl Page {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StoreReadClock {
+    WindowsQpc,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreReadObservation {
+    pub pid: u32,
+    pub object: String,
+    pub bytes: usize,
+    pub started_ns: u64,
+    pub finished_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock: Option<StoreReadClock>,
+}
+
+impl StoreReadObservation {
+    #[cfg(windows)]
+    pub(crate) fn measure(
+        object: &str,
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<(Vec<u8>, Self)> {
+        use kvalah_platform::appcontainer::monotonic_ns;
+        let started = monotonic_ns()?;
+        let bytes = read()?;
+        let finished = monotonic_ns()?;
+        vector(&bytes, &parse_id(object)?)?;
+        let result = Self {
+            pid: std::process::id(),
+            object: object.into(),
+            bytes: bytes.len(),
+            started_ns: started,
+            finished_ns: finished,
+            clock: Some(StoreReadClock::WindowsQpc),
+        };
+        result.verify(std::process::id(), object)?;
+        Ok((bytes, result))
+    }
+
+    pub fn verify(&self, pid: u32, object: &str) -> io::Result<()> {
+        parse_id(object)?;
+        check(
+            self.pid == pid
+                && pid != 0
+                && self.object == object
+                && self.bytes == LEN
+                && self.started_ns <= self.finished_ns,
+        )
+    }
+
+    pub fn verify_qpc_lifetime(
+        &self,
+        before_resume_ns: u64,
+        exit_observed_ns: u64,
+        job_empty_observed_ns: u64,
+    ) -> io::Result<()> {
+        if self.clock == Some(StoreReadClock::WindowsQpc)
+            && before_resume_ns > 0
+            && before_resume_ns <= self.started_ns
+            && self.started_ns <= self.finished_ns
+            && self.finished_ns <= exit_observed_ns
+            && exit_observed_ns <= job_empty_observed_ns
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fragment reading does not fit the observed AppContainer QPC lifetime",
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn store_read_observation_checks_pid_object_size_and_clock_order() -> io::Result<()> {
+    let first = "a".repeat(64);
+    let mut observed = StoreReadObservation {
+        pid: 16,
+        object: first.clone(),
+        bytes: LEN,
+        started_ns: 10,
+        finished_ns: 20,
+        clock: None,
+    };
+    observed.verify(16, &first)?;
+    assert!(observed.verify_qpc_lifetime(10, 20, 21).is_err());
+    let legacy = serde_json::to_vec(&observed)?;
+    assert!(!String::from_utf8_lossy(&legacy).contains("clock"));
+    observed.clock = Some(StoreReadClock::WindowsQpc);
+    observed.verify_qpc_lifetime(9, 20, 21)?;
+    assert!(observed.verify_qpc_lifetime(11, 20, 21).is_err());
+    assert!(observed.verify_qpc_lifetime(9, 19, 21).is_err());
+    assert!(observed.verify_qpc_lifetime(9, 21, 20).is_err());
+    assert!(observed.verify(17, &first).is_err());
+    assert!(observed.verify(16, &"b".repeat(64)).is_err());
+    observed.finished_ns = 8;
+    assert!(observed.verify(16, &first).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
@@ -250,12 +433,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registered_ui_workload_cannot_be_treated_as_short_or_full() {
+        let selection = Selection::parse(ui_qualification::MODE, 32).unwrap();
+        assert_eq!(selection, Selection::ScoreUiQualificationV1);
+        assert!(!selection.is_campaign());
+        assert_eq!(
+            selection.catalog_file(),
+            Some(ui_qualification::CATALOG_FILE)
+        );
+        assert_eq!(selection.indices(), &ui_qualification::INDICES);
+        assert!(selection.source_page(0).is_err());
+        assert_eq!(selection.cache(0).unwrap(), Some(campaign::Cache::Cold));
+        assert!(selection.cache(512).is_err());
+        assert!(selection.plan(b"[]", b"{}", None).is_err());
+        assert!(Selection::parse(ui_qualification::MODE, 3).is_err());
+        assert!(Selection::parse(ui_qualification::MODE, 33).is_err());
+        assert!(Selection::parse(ui_qualification::MODE, 128).is_err());
+        assert!(Selection::parse("score-four", 32).is_err());
+    }
+
+    #[test]
     fn only_the_frozen_one_and_three_are_short() {
         for n in [0, 1, 2, 4, 5, 64, 127, 128, usize::MAX] {
             assert!(Selection::parse("score-short-four", n).is_err());
         }
         assert!(Selection::parse("score-short", 3).is_err());
         assert!(Selection::parse("score-four", 3).is_err());
+        assert!(Selection::parse("score-four", 127).is_err());
+        assert!(Selection::parse("score-four", 129).is_err());
+        assert!(Selection::parse("score-local", 128).is_err());
+        assert!(Selection::ScoreFour.plan(b"[]", b"{}", None).is_err());
+        assert!(
+            Selection::ScoreFour
+                .plan(b"[]", b"{}", Some(b"{}"))
+                .is_err()
+        );
+        assert!(
+            Selection::ScoreShort
+                .plan(b"[]", b"{}", Some(b"{}"))
+                .is_err()
+        );
+        assert_eq!(Selection::parse("score-four", 128).unwrap().indices(), &ALL);
         assert_eq!(Selection::parse("score-short", 1).unwrap().indices(), &[0]);
         assert_eq!(
             Selection::parse("score-short-four", 3).unwrap().indices(),

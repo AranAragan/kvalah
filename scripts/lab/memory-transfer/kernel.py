@@ -15,11 +15,18 @@ PROTOCOL = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
 DONOR = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945"
 TARGET = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 IDS = [362, 425, 356, 422]
-SHORT_INPUTS = {
+UI_MODE = "score-ui-qualification-v1"
+UI_CATALOG = "27af7a1e1bbc8f3eb97b3e4d496eb0343f23bb387a9ab8240949e64a5a0d3a62"
+PROTECTED_INPUTS = {
     "score-short": ("2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5", [0]),
     "score-short-four": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
+    "score-short-cache-v1": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
+    UI_MODE: ("db193f69e715f528569ea8ae4026a53b7e5e96a9b68ecea4386a8ff70d8cc878",
+              [7, 8, 12, 14, 15, 19, 20, 22, 23, 24, 25, 26, 27, 29, 30, 31,
+               34, 38, 39, 40, 41, 43, 45, 49, 51, 52, 53, 54, 56, 57, 59, 60]),
+    "score-four": ("bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1", range(128)),
 }
-LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop", *SHORT_INPUTS}
+LIVE = {"score-local", "score-three", "score-phone", "score-drop", *PROTECTED_INPUTS}
 
 
 def require(ok):
@@ -40,13 +47,17 @@ def canonical(row):
     return (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def verify_page_bind(root, count):
+def verify_page_bind(root, count, mode=None, rows=None):
     """Refuse to place a page on CUDA unless the bind names those exact bytes and grants nothing."""
     path = Path(root) / "cuda-page-bind.json"
-    require(path.is_file() and 0 < path.stat().st_size <= 8192)
+    ui = mode == UI_MODE
+    require(count == len(PROTECTED_INPUTS[UI_MODE][1]) if ui else count in {1, 3, 128})
+    limit = 16 * 1024 if count == 128 else 8192
+    require(path.is_file() and 0 < path.stat().st_size <= limit)
     bind = json.loads(path.read_bytes())
     require(
-        bind.get("schema") == 1
+        bind.get("schema") == (2 if ui else 1)
+        and (mode is None or bind.get("selection") == mode)
         and bind.get("grants") is False
         and bind.get("model_started_by_bind") is False
         and bind.get("opens_connection") is False
@@ -54,15 +65,51 @@ def verify_page_bind(root, count):
     )
     pages = bind.get("pages")
     require(isinstance(pages, list) and len(pages) == count)
+    if ui:
+        require(isinstance(rows, list) and len(rows) == count)
+        identities = []
+        for index, (page, row) in enumerate(zip(pages, rows)):
+            require(
+                isinstance(page, dict)
+                and page.get("row") == row["hash"]
+                and page.get("source_index") == PROTECTED_INPUTS[UI_MODE][1][index]
+                and type(page.get("bytes")) is int
+                and page["bytes"] % 3072 == 0
+            )
+            identities.append(dict(positions=page["bytes"] // 3072, row=row["hash"],
+                                   sha256=page.get("digest"), source_index=page["source_index"]))
+        require(sha(canonical(dict(pages=identities, schema=1))) == UI_CATALOG)
     for index, page in enumerate(pages):
-        raw = (Path(root) / f"page-{index}").read_bytes()
-        require(isinstance(page, dict) and page.get("digest") == sha(raw) and page.get("bytes") == len(raw))
+        require(isinstance(page, dict))
+        source = Path(root) / f"page-{index}"
+        require(source.is_file() and 0 < source.stat().st_size == page.get("bytes") <= 192 * 3072)
+        raw = source.read_bytes()
+        require(page.get("digest") == sha(raw) and page.get("bytes") == len(raw))
         require(len(raw) == count_page_bytes(raw))
+    return bind
 
 
 def count_page_bytes(raw):
     require(len(raw) > 0 and len(raw) % 3072 == 0)
     return len(raw)
+
+
+def read_protected_page(path, expected, first_digest):
+    size = expected["bytes"]
+    require(type(size) is int and 3072 <= size <= 192 * 3072 and size % 3072 == 0)
+    with path.open("rb", buffering=0) as source:
+        require(os.fstat(source.fileno()).st_size == size)
+        # The Windows supervisor observes this read on the same QPC clock.
+        opened_ns = time.perf_counter_ns()
+        fragment = source.read(3072)
+        read_ns = time.perf_counter_ns()
+        require(len(fragment) == 3072 and sha(fragment) == first_digest)
+        # The bytes from this timed read become the first vector in the actual tensor.
+        raw = fragment + source.read(size - len(fragment))
+        require(os.fstat(source.fileno()).st_size == size)
+    require(len(raw) == size and sha(raw) == expected["digest"])
+    return raw, {"position": 0, "offset": 0, "bytes": len(fragment), "sha256": first_digest,
+                 "started_ns": str(opened_ns), "finished_ns": str(read_ns)}
 
 
 def load_backend():
@@ -80,7 +127,7 @@ def load_backend():
 
 
 class Frozen:
-    def __init__(self, path, donor, rows):
+    def __init__(self, path, donor, rows, progress=None):
         self.d = 1536 if donor else 896
         self.n = 28 if donor else 24
         self.kv = 2
@@ -104,6 +151,8 @@ class Frozen:
                     subset = seen if k == "model.embed_tokens.weight" else IDS
                     a = torch.index_select(a, 0, torch.tensor(subset))
                 self.w[k] = a.to("cuda")
+                if progress is not None and len(self.w) == 1:
+                    progress("loading-observed", time.perf_counter_ns())
         self.embed = self.w["model.embed_tokens.weight"]
         self.head = (self.w["lm_head.weight"] if donor else self.embed[IDS]).float()
         if donor:
@@ -130,7 +179,7 @@ class Frozen:
         y = F.linear(x, w[prefix + ".weight"], w[prefix + ".bias"])
         return y.view(*x.shape[:2], heads, dim).transpose(1, 2)
 
-    def encode(self, tokens):
+    def encode(self, tokens, progress=None):
         require(1 <= len(tokens) <= 8)
         width = max(map(len, tokens))
         require(0 < width <= 192 and all(row and min(row) >= 0 and max(row) < 151936 for row in tokens))
@@ -138,6 +187,8 @@ class Frozen:
             tokens = [[self.remap[t] for t in row] for row in tokens]
         ids = torch.tensor([r + [0] * (width - len(r)) for r in tokens], device="cuda")
         x, w = F.embedding(ids, self.embed), self.w
+        if progress is not None:
+            progress("computing-observed", time.perf_counter_ns())
         # Right padding cannot influence earlier positions under causal attention.
         for i in range(self.n):
             p = "model.layers." + str(i)
@@ -274,9 +325,9 @@ def fit(h, x, head, gold, initial_state):
         yield epoch, loss_sum / len(gold), p
 
 
-def encode_batch(model, rows):
+def encode_batch(model, rows, progress=None):
     tokens = [r["prompt"] for r in rows]
-    all_hidden = model.encode(tokens)
+    all_hidden = model.encode(tokens, progress)
     return torch.stack([x[len(t)-1] for x, t in zip(all_hidden, tokens)]).float()
 
 
@@ -296,7 +347,7 @@ def bank_at(inp):
     return keys, vectors
 
 
-def execute(mode, rows, model, inp, out):
+def execute(mode, rows, model, inp, out, page_bind=None, progress=None):
     if mode == "extract":
         for start, n, bank in table_rows(rows, model):
             if bank is None:
@@ -345,7 +396,13 @@ def execute(mode, rows, model, inp, out):
             hits = len(ids)
             page = inp / ("page-" + str(i))
             require(hits <= 192 and page.stat().st_size == hits * 3072)
-            raw = page.read_bytes()
+            if mode in PROTECTED_INPUTS:
+                require(page_bind is not None and hits > 0)
+                bound = page_bind["pages"][i]
+                require(bound["bytes"] == hits * 3072)
+                raw, fragment_read = read_protected_page(page, bound, ids[0])
+            else:
+                raw = page.read_bytes()
             read_bytes = len(raw)
             digest = sha(raw)
             require([sha(raw[j:j+3072]) for j in range(0, len(raw), 3072)] == ids)
@@ -356,7 +413,8 @@ def execute(mode, rows, model, inp, out):
             hits = n[0]
             if mode == "score-target":
                 shuffled, _ = retrieve([r["query"]], bank, True)
-        hidden = encode_batch(model, [r])
+        kernel_started_ns = time.perf_counter_ns()
+        hidden = encode_batch(model, [r], progress)
         base = F.linear(hidden, model.head)
         if donor:
             predictions = {"donor": base}
@@ -369,13 +427,17 @@ def execute(mode, rows, model, inp, out):
             require(memory_cuda.is_cuda and hidden.is_cuda and model.head.is_cuda)
             predictions = {mode: adjusted(hidden, memory_cuda, model.head, states[1])}
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
+        kernel_finished_ns = time.perf_counter_ns()
+        if progress is not None:
+            progress("computing-finished", kernel_finished_ns)
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
         record = {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
-        if mode in SHORT_INPUTS:
-            record.update(source_index=SHORT_INPUTS[mode][1][i], row_hash=r["hash"],
+        if mode in PROTECTED_INPUTS:
+            record.update(source_index=PROTECTED_INPUTS[mode][1][i], row_hash=r["hash"],
                           logits=logits[mode], page_tensor_device=str(memory_cuda.device),
-                          compute_device=str(hidden.device))
+                          compute_device=str(hidden.device), fragment_read=fragment_read,
+                          kernel_started_ns=str(kernel_started_ns), kernel_finished_ns=str(kernel_finished_ns))
         yield record
     require(len(outputs) == len(rows))
     write_output(out / "predictions.json", outputs)
@@ -438,11 +500,11 @@ def run():
     cfg = json.loads(packet)
     inp = Path(cfg["root"])
     mode = cfg["mode"]
-    short = SHORT_INPUTS.get(mode)
-    denials = isolation(short is not None)
+    protected = PROTECTED_INPUTS.get(mode)
+    denials = isolation(protected is not None)
     require(cfg["protocol"] == PROTOCOL and mode in LIVE | {"extract", "fit", "score-donor", "score-target"})
     if mode in LIVE:
-        require(cfg["n"] == (len(short[1]) if short else 128))
+        require(cfg["n"] == (len(protected[1]) if protected else 128))
     donor = mode in {"extract", "score-donor"}
     allowed = {"rows.json", "model.safetensors"}
     if mode in LIVE:
@@ -451,24 +513,34 @@ def run():
         allowed.update(("keys.json", "table.safetensors"))
         if mode != "fit":
             allowed.update(("matched.safetensors", "memory.safetensors"))
-    supplied = allowed | ({"page-"+str(i) for i in range(len(short[1]))} if short else set())
-    if short:
+    supplied = allowed | ({"page-"+str(i) for i in range(len(protected[1]))} if protected else set())
+    if protected:
         supplied.add("cuda-page-bind.json")
     require(set(cfg["files"]) == allowed and {x.name for x in inp.iterdir()} == supplied)
-    if short:
-        verify_page_bind(inp, len(short[1]))
-    if short:
-        require(cfg["files"]["rows.json"] == short[0])
+    if protected:
+        require(cfg["files"]["rows.json"] == protected[0])
     require(cfg["files"]["model.safetensors"] == (DONOR if donor else TARGET))
     for name, digest in cfg["files"].items():
         require(file_hash(inp / name) == digest)
     rows = json.loads((inp / "rows.json").read_bytes())
     require(len(rows) == cfg["n"] and len({r["hash"] for r in rows}) == cfg["n"])
     require(all(("label" in r) == (mode == "fit") for r in rows))
+    page_bind = verify_page_bind(inp, len(protected[1]), mode, rows) if protected else None
+
+    def publish_progress(stage, at_ns):
+        path = out / ("progress-" + stage)
+        temporary = path.with_suffix(".tmp")
+        write_output(temporary, dict(stage=stage, pid=os.getpid(), qpc_ns=str(at_ns)))
+        temporary.rename(path)
+
+    progress = (publish_progress if mode == "score-short" and
+                os.environ.get("KVALAH_MT013_CAPTURE_STOP_PROGRESS") == "1" else None)
     load_backend()
-    model = Frozen(inp / "model.safetensors", donor, rows)
+    model = Frozen(inp / "model.safetensors", donor, rows, progress)
     versions = {k: w._version for k, w in model.w.items()}
     require(all(w.is_cuda and not w.requires_grad for w in model.w.values()))
+    if progress is not None:
+        progress("loading-finished", time.perf_counter_ns())
 
     def deliver(index, data):
         torch.cuda.synchronize()
@@ -484,7 +556,7 @@ def run():
     deliver(0, dict(torch=str(torch.__version__), cuda=torch.version.cuda, frozen=len(versions),
                     container=True, capabilities=0, probes=len(denials), access_denials=denials,
                     reference=parity(model, rows[0]) if mode in ('extract', 'fit') else None))
-    for index, record in enumerate(execute(mode, rows, model, inp, out), 1):
+    for index, record in enumerate(execute(mode, rows, model, inp, out, page_bind, progress), 1):
         deliver(index, record)
     require(versions == {k: w._version for k, w in model.w.items()})
     write_output(out / "terminal.json", dict(pid=os.getpid(), steps=index, frozen=True,

@@ -124,7 +124,19 @@ impl Coordinator {
     pub(crate) async fn update_status(&self, device: DeviceId, id: String) -> Result<Value> {
         self.read(move |tx| {
             Device::get(tx, &device, false)?;
-            status(tx, &id, &device)
+            // A recovering Worker may only have its durable idempotency key.
+            // Looking up the original update does not renew the upload lease.
+            let update = if hex_width(&id, 64) {
+                tx.query_row(
+                    "SELECT update_id FROM updates WHERE idempotency_key=? AND device_id=?",
+                    params![id, device.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(sql_error)?
+            } else {
+                id
+            };
+            status(tx, &update, &device)
         })
         .await
     }
@@ -655,6 +667,52 @@ mod preparation_tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn accepted_update_can_be_recovered_by_key_without_an_upload_lease() {
+        let (_dir, app, owner) = fixture().await;
+        let other: DeviceId = format!("dev-{}", "42".repeat(16)).parse().unwrap();
+        let other_id = other.clone();
+        let key = sha256(b"journaled idempotency key").to_string();
+        let stored = key.clone();
+        let public = STANDARD.encode(SigningKey::from_bytes(&[42; 32]).verifying_key().as_bytes());
+        app.write(move |db| {
+            db.execute(
+                "INSERT INTO devices(id,public_key,alias,state,created_at,session_id)
+                VALUES(?,?,'other','active',0,'other-session')",
+                params![other_id.as_str(), public],
+            )
+            .map_err(sql_error)?;
+            db.execute(
+                "UPDATE updates SET idempotency_key=?,state='accepted'",
+                [stored],
+            )
+            .map_err(sql_error)?;
+            db.execute("UPDATE tasks SET lease_expires_at=1", [])
+                .map_err(sql_error)?;
+            db.execute("UPDATE rounds SET state='SEALING'", [])
+                .map_err(sql_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let before = observed(&app).await;
+        let recovered = app.update_status(owner.clone(), key.clone()).await.unwrap();
+        assert_eq!(recovered["update_id"], "update");
+        assert_eq!(recovered["task_id"], "task");
+        assert_eq!(recovered["payload_sha256"], sha256(b"body").to_string());
+        assert_eq!(recovered["state"], "accepted");
+        assert_eq!(recovered["round_state"], "SEALING");
+        assert_eq!(
+            app.update_status(owner, "update".into()).await.unwrap(),
+            recovered
+        );
+        assert_eq!(
+            app.update_status(other, key).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(observed(&app).await, before);
     }
 
     type Probe = (

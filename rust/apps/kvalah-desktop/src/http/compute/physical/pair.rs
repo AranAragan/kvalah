@@ -5,6 +5,8 @@ mod engine02;
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
 mod fragment;
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
+pub(crate) use fragment::{SANDBOX_WORKER, sandbox_worker as fragment_sandbox_worker};
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
 mod memory;
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
 mod short;

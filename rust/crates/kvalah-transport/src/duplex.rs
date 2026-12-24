@@ -383,6 +383,34 @@ impl Pair {
         )
     }
 
+    /// Direct server admission with the bounded transport's normal quota and deadlines.
+    pub fn accept_bounded_observed(
+        endpoint: SocketAddrV4,
+        worker: Ipv4Addr,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        admission: (&mut dyn FnMut() -> io::Result<()>, Arc<WireQuota>),
+        observe: &dyn Fn(DeliveryEvent),
+    ) -> io::Result<Self> {
+        let (guard, quota) = admission;
+        Self::connect(
+            endpoint,
+            Some(worker),
+            false,
+            certificate,
+            key,
+            pin,
+            Admission {
+                guard: Some(guard),
+                quota: Some(quota),
+                report: Some(observe),
+                read_timeout: Duration::from_millis(250),
+                write_timeout: Duration::from_millis(250),
+            },
+        )
+    }
+
     /// Only the receiver holds the TLS identity and sees application bytes.
     pub fn open_relayed(
         stream: impl Read + Write + Send + 'static,
@@ -497,10 +525,11 @@ impl Pair {
             let mut sock = if rendezvous {
                 meter(TcpStream::connect_timeout(&endpoint.into(), io_wait)?)?
             } else {
+                check()?;
                 observe("bind");
                 let listener = TcpListener::bind(endpoint)?;
-                observe("listening");
                 listener.set_nonblocking(true)?;
+                observe("listening");
                 loop {
                     check()?;
                     if start.elapsed() > Duration::from_secs(150) {

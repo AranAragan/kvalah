@@ -298,7 +298,9 @@ pub fn volume_kind(directory: &File) -> &'static str {
 }
 
 #[cfg(windows)]
-pub fn file_allocation(file: &File) -> io::Result<u64> {
+fn windows_file_facts(
+    file: &File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::FILE_STANDARD_INFO> {
     use std::{mem::size_of, os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
@@ -317,6 +319,24 @@ pub fn file_allocation(file: &File) -> io::Result<u64> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(facts)
+}
+
+#[cfg(windows)]
+pub fn require_single_file_link(file: &File) -> io::Result<()> {
+    let facts = windows_file_facts(file)?;
+    if facts.Directory || facts.NumberOfLinks != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a single-link regular file",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn file_allocation(file: &File) -> io::Result<u64> {
+    let facts = windows_file_facts(file)?;
     if facts.Directory {
         return Err(io::Error::other("allocation requires a regular file"));
     }

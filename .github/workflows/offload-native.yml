@@ -24,8 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: offload-native-${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}
-  cancel-in-progress: ${{ !(github.event_name != 'push') }}
+  group: offload-native-${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
 env:
   OFFLOAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -38,6 +38,9 @@ jobs:
       matrix:
         os: [windows-2025, macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ matrix.os == 'macos-26' && 'kvalah-hosted-mac-native-v1' || format('kvalah-hosted-offload-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.os) }}
+      queue: max
     timeout-minutes: 35
     defaults:
       run:
@@ -57,11 +60,15 @@ jobs:
           python-version: '3.12'
       - name: Install test oracle and pinned tools
         run: |
-          python -B rust/tests/offload/check-triggers.py
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$OFFLOAD_SHA"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          topology="$RUNNER_TEMP/kvalah-offload-topology"
+          if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi
+          rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology"
+          "$topology" queued-rust-quality-fixtures "$GITHUB_WORKSPACE"
           npm ci --prefix offload --ignore-scripts --no-audit --no-fund
           python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Format, Clippy and native tests
         run: |
           cargo +1.100.1 fmt --manifest-path rust/Cargo.toml -p kvalah-offload -p kvalah-offload-mcp -p kvalah-remote-offload -- --check
@@ -74,6 +81,7 @@ jobs:
           cargo +1.89.0 check --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp -p kvalah-remote-offload
       - name: Native stdio acceptance and paired performance
         run: |
+          set -euo pipefail
           cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp
           binary=rust/target/release/kvalah-offload-mcp
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
@@ -81,27 +89,32 @@ jobs:
           mkdir -p "$evidence"
           printf '%s\n' "$OFFLOAD_SHA" > "$evidence/source-sha.txt"
           node rust/tests/offload/sdk-smoke.mjs "$binary" | tee "$evidence/sdk-smoke.json"
-          python -X utf8 -B rust/tests/offload/verify_auto.py "$binary" "$evidence/auto.json" "$OFFLOAD_SHA"
+          python -X utf8 -B rust/tests/offload/verify_auto.py "$binary" "$evidence/auto.json" "$OFFLOAD_SHA" --capture-only
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_routing -- \
+            "$evidence/auto.json" "$OFFLOAD_SHA" --binary "$binary" > "$evidence/auto-rust-review.json"
           python -X utf8 -B rust/tests/offload/verify.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/verification.json"
           python -X utf8 -B rust/tests/offload/benchmark.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/benchmark.json"
           python -X utf8 -B rust/tests/offload/verify_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/ast-verification.json"
-          flags=()
-          if [ "$RUNNER_OS" = Linux ]; then flags+=(--real --coverage-output "$evidence/typescript-coverage.json"); fi
-          python -X utf8 -B rust/tests/offload/bench_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --pairs 12 --cold-pairs 4 "${flags[@]}" --output "$evidence/ast-benchmark.json"
+          # The Bash shipped with macOS treats an empty array as unset under nounset.
+          set --
+          if [ "$RUNNER_OS" = Linux ]; then set -- --real --coverage-output "$evidence/typescript-coverage.json"; fi
+          python -X utf8 -B rust/tests/offload/bench_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --pairs 12 --cold-pairs 4 "$@" --output "$evidence/ast-benchmark.json"
           git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs
       - name: Native Desktop Offload contracts and shared IPC
         run: |
+          set -euo pipefail
           cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-offload-mcp
           desktop=rust/target/debug/kvalah-desktop
           mcp=rust/target/debug/kvalah-offload-mcp
           if [ "$RUNNER_OS" = Windows ]; then desktop="$desktop.exe"; mcp="$mcp.exe"; fi
           evidence=rust/target/offload-l2-evidence
-          python -B rust/tests/offload/test_paired_usage.py
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib offload_accounting::tests
           node --test rust/tests/offload/pr11-gpu-selection.test.mjs
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_RECORD_REGRESSION=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/shared-load.mjs "$desktop" "$mcp" "$evidence/shared-load.json"
-          python -B rust/tests/offload/check-gates.py "$evidence" "$OFFLOAD_SHA"
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- \
+            "$evidence" "$OFFLOAD_SHA" "$RUNNER_OS" "$desktop" "$mcp" > "$evidence/mandatory-contracts.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

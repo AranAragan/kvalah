@@ -125,6 +125,7 @@ struct Fixture {
     id: AtomicUsize,
     approved: Mutex<Vec<String>>,
     shell: Mutex<Vec<String>>,
+    shell_stdout: Mutex<String>,
     allow: bool,
     stop_after_output: bool,
     block_terminal: bool,
@@ -155,10 +156,17 @@ impl ToolHost for Fixture {
             Approval::Denied
         })
     }
-    async fn terminal(&self, _: &str, text: String) -> Result<(), TurnError> {
-        let started = text.contains("started");
+    async fn terminal(&self, kind: &str, text: String) -> Result<(), TurnError> {
+        let started = if self.stop_after_output && kind == "stdout" {
+            let mut stdout = self.shell_stdout.lock().unwrap();
+            stdout.push_str(&text);
+            stdout.contains("started\n")
+        } else {
+            false
+        };
         self.shell.lock().unwrap().push(text);
-        if self.stop_after_output && started {
+        if started {
+            self.shell_phase("startup_marker", None);
             self.stopped.store(true, Ordering::Release);
             if self.block_terminal {
                 std::future::pending::<()>().await;
@@ -263,11 +271,19 @@ async fn assert_shell_cancellation(block_terminal: bool) {
     } else {
         "printf 'started\\n'; sleep 10; printf 'continued\\n'"
     };
+    // Let the real command use the supported startup/execution window. Measure
+    // cancellation and reaping from the actual stdout marker, independently of
+    // approval, workflow persistence and PowerShell startup.
+    const SHELL_TIMEOUT_SECONDS: u64 = 30;
+    let setup_allowance = std::time::Duration::from_secs(5);
+    let cancel_and_reap_limit = std::time::Duration::from_secs(4);
     let answer = tokio::time::timeout(
-        std::time::Duration::from_secs(7),
+        setup_allowance
+            + std::time::Duration::from_secs(SHELL_TIMEOUT_SECONDS)
+            + cancel_and_reap_limit,
         tools.execute(
             &host,
-            &call("run_shell", json!({"command":command})),
+            &call("run_shell", json!({"command":command,"timeoutSeconds":SHELL_TIMEOUT_SECONDS})),
             &mut chat,
         ),
     )
@@ -288,11 +304,30 @@ async fn assert_shell_cancellation(block_terminal: bool) {
     let output = host.shell.lock().unwrap().concat();
     assert!(output.contains("started"));
     assert!(!output.contains("continued"));
+    if cfg!(windows) {
+        assert!(project.join("fixture-shell-started").is_file());
+    }
     let phases = host.shell_phases.lock().unwrap();
-    assert!(
+    let phase = |name| {
         phases
             .iter()
-            .any(|(phase, pid, _)| *phase == "reaped" && pid.is_some()),
+            .find(|(label, _, _)| *label == name)
+            .unwrap_or_else(|| panic!("missing {name:?} in {phases:?}"))
+    };
+    let (_, spawned_pid, _) = phase("spawn_result");
+    let (_, _, marker_ms) = phase("startup_marker");
+    let (_, cancelled_pid, cancelled_ms) = phase("cancel_observed");
+    let (_, reaped_pid, reaped_ms) = phase("reaped");
+    assert!(
+        spawned_pid.is_some() && spawned_pid == cancelled_pid && spawned_pid == reaped_pid,
+        "{phases:?}"
+    );
+    assert!(
+        marker_ms <= cancelled_ms && cancelled_ms <= reaped_ms,
+        "{phases:?}"
+    );
+    assert!(
+        reaped_ms - marker_ms <= cancel_and_reap_limit.as_millis(),
         "{phases:?}"
     );
     eprintln!("Shell cancellation phases, block_terminal={block_terminal}: {phases:?}");

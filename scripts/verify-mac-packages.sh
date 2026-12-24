@@ -52,7 +52,7 @@ verify_bundle() {
   test "$executable" = kvalah
   test -x "$app/Contents/MacOS/$executable"
   test "$(/usr/bin/lipo -archs "$app/Contents/MacOS/$executable")" = "$native_arch"
-  node "$scripts_dir/verify-package-licenses.mjs" "$app/Contents/Resources/app"
+  "$checker" --check-licenses "$scripts_dir/.." "$app/Contents/Resources/app"
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 }
 
@@ -71,49 +71,33 @@ verify_entitlements() {
   local bin
   for bin in "$app/Contents/MacOS/kvalah" "$app/Contents/Frameworks/kvalah Helper (Renderer).app/Contents/MacOS/kvalah Helper (Renderer)"; do
     /usr/bin/codesign --display --entitlements :- "$bin" > "$scratch/entitlements.plist"
-    python3 - "$scratch/entitlements.plist" "$bin" <<'PY'
-import plistlib
-import sys
-from pathlib import Path
-
-entitlements = plistlib.loads(Path(sys.argv[1]).read_bytes())
-if entitlements.get("com.apple.security.cs.allow-jit") is not True or entitlements.get("com.apple.security.get-task-allow"):
-    sys.exit(f"Invalid production entitlements: {sys.argv[2]}")
-PY
+    if ! "$checker" --check-entitlements "$scratch/entitlements.plist"; then
+      printf 'Invalid production entitlements in %s\n' "$bin" >&2
+      return 1
+    fi
   done
 }
 
-check_smoke() {
-  local app=$1
-  local profile="$scratch/profile"
-  mkdir "$profile"
-  # Launch the renamed bundle through LaunchServices, as Finder does.
-  node --input-type=module - "$app" "$profile" <<'JS'
-import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-const [bundle,profile]=process.argv.slice(2);
-const open=spawnSync('/usr/bin/open',['-n','-W','--env',`KVALAH_TEST_ROOT=${profile}`,
-  '--env','KVALAH_SMOKE_TEST=1','--stderr',path.join(profile,'native-stderr.log'),bundle],{encoding:'utf8',timeout:90000});
-for(const name of ['native-stderr.log','smoke-error.txt']){
-  const file=path.join(profile,name);
-  if(fs.existsSync(file))process.stderr.write(fs.readFileSync(file,'utf8').slice(-5000));
-}
-if(open.error)throw open.error;
-assert.equal(open.status,0,open.stderr);
-const result=JSON.parse(fs.readFileSync(path.join(profile,'smoke-result.json'),'utf8'));
-assert.ok(result.composer&&result.review,'The shipped Desktop UI did not initialize');
-console.log('LaunchServices and Desktop smoke passed from the extracted ZIP');
-JS
-}
+if [[ ${KVALAH_CI_MAC_ZIP_RUST_BIN+x} == x ]]; then
+  checker=$KVALAH_CI_MAC_ZIP_RUST_BIN
+else
+  target="$scratch/archive-check-target"
+  cargo +1.89.0 build --quiet --locked --release \
+    --manifest-path "$scripts_dir/../rust/Cargo.toml" \
+    --target-dir "$target" -p kvalah-protocol --example verify_macos_archive
+  checker="$target/release/examples/verify_macos_archive"
+fi
+if [[ "$checker" != /* || ! -f "$checker" || ! -x "$checker" || -L "$checker" ]]; then
+  printf '%s\n' 'Missing or invalid Rust macOS archive checker.' >&2
+  exit 1
+fi
 
 rm -f -- "$prefix.verified.sha256" "$prefix.verification.json"
 # Inspect Unix modes and the link graph before extracting. ditto preserves native ZIP metadata.
-python3 "$scripts_dir/verify-mac-archive.py" "$prefix.zip" "$version" "$arch" > "$scratch/archive.json"
+"$checker" "$prefix.zip" "$version" "$arch" > "$scratch/archive.json"
 /usr/bin/ditto -x -k "$prefix.zip" "$scratch/zip"
 zip_app="$scratch/zip/kvalah.app"
-python3 "$scripts_dir/verify-mac-archive.py" "$prefix.zip" "$version" "$arch" --extracted "$zip_app" > "$scratch/archive.json"
+"$checker" "$prefix.zip" "$version" "$arch" --extracted "$zip_app" > "$scratch/archive.json"
 verify_bundle "$zip_app"
 
 /usr/bin/hdiutil verify "$prefix.dmg"
@@ -124,20 +108,7 @@ verify_bundle "$image_app"
 cmp "$zip_app/Contents/MacOS/kvalah" "$image_app/Contents/MacOS/kvalah"
 
 if [[ "$mode" == --distribution ]]; then
-  python3 - "$scratch/archive.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-report = json.loads(Path(sys.argv[1]).read_text())
-team = report["mach_o"]["kvalah.app/Contents/MacOS/kvalah"]["signature"]["team_id"]
-for file, properties in report["mach_o"].items():
-    signature = properties["signature"]
-    if signature["ad_hoc"] or not team or signature["team_id"] != team or signature["cms_bytes"] <= 0:
-        sys.exit(f"Developer ID signature is missing: {file}")
-    if properties["type"] == 2 and not signature["hardened_runtime"]:
-        sys.exit(f"Hardened Runtime is disabled: {file}")
-PY
+  "$checker" --check-distribution "$scratch/archive.json"
   verify_distribution "$zip_app"
   verify_entitlements "$zip_app"
   verify_distribution "$image_app"
@@ -148,20 +119,17 @@ fi
 detach_image
 if [[ "$launch" == --launch ]]; then
   mv "$zip_app" "$scratch/zip/kvalah 4.app"
-  check_smoke "$scratch/zip/kvalah 4.app"
+  if ! "$checker" --launch-smoke "$scratch/zip/kvalah 4.app" "$scratch/profile"; then
+    # LaunchServices may still own the application after an unconfirmed exit.
+    # Retain the disposable profile and its diagnostics for recovery.
+    trap - EXIT
+    printf 'LaunchServices evidence retained at %s\n' "$scratch" >&2
+    exit 1
+  fi
 fi
 
 # Evidence belongs to the exact packaged bytes. Check it again in the publish job.
-(cd "$release_dir" && /usr/bin/shasum -a 256 "$stem.zip" "$stem.dmg") > "$prefix.verified.sha256"
-python3 - "$scratch/archive.json" "$prefix.verification.json" "$mode" "$launch" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-report = json.loads(Path(sys.argv[1]).read_text())
-report.update(signature_verification="PASS", image_verification="PASS",
-              gatekeeper="PASS" if sys.argv[3] == "--distribution" else "NOT RUN",
-              stapled_notarization="PASS" if sys.argv[3] == "--distribution" else "NOT RUN",
-              launch_services="PASS" if sys.argv[4] == "--launch" else "NOT RUN")
-Path(sys.argv[2]).write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-PY
+"$checker" --finalize "$scratch/archive.json" "$mode" "$launch" > "$scratch/verification.json"
+(cd "$release_dir" && /usr/bin/shasum -a 256 "$stem.zip" "$stem.dmg") > "$scratch/verified.sha256"
+/bin/mv "$scratch/verification.json" "$prefix.verification.json"
+/bin/mv "$scratch/verified.sha256" "$prefix.verified.sha256"

@@ -1,10 +1,13 @@
-param([string]$Root,[string]$Project,[string]$Sdk,[string]$Msi,[string]$Name,[string]$ArmSha)
+param([string]$Root,[string]$Project,[string]$Sdk,[string]$Msi,[string]$Name,[string]$ArmSha,
+      [string]$CampaignCold,[string]$CampaignVerified,[string]$RegisteredUiReads)
 $ErrorActionPreference='Stop'
 if($Name -notmatch '^apk-[a-z]{1,6}$' -or $Msi -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' -or [IPAddress]::Parse($Msi).ToString() -ne $Msi){throw 'invalid build data'}
 $buildTools="$Sdk/build-tools/35.0.0"
 $android="$Sdk/platforms/android-35/android.jar"
 $private="$Root/vault/private-msi"
 $app="$Project/scripts/lab/memory-transfer/android"
+$archive=@('+1.89.0','run','--quiet','--locked','--manifest-path',"$Project/rust/Cargo.toml",
+           '--target','x86_64-pc-windows-msvc','-p','kvalah-protocol','--example','mt01_apk_archive','--')
 $work="$private/$Name"
 $arm="$Root/target/aarch64-linux-android/release/kvalah-memory-lab"
 $context=(Get-FileHash "$Root/evidence/protocol.json").Hash.ToLowerInvariant()
@@ -18,6 +21,18 @@ function Invoke-LabTool {
 New-Item -ItemType Directory "$work/classes","$work/lib/arm64-v8a","$work/dex"|Out-Null
 Push-Location $work
 try {
+ if([bool]$CampaignCold -ne [bool]$CampaignVerified){throw 'Both frozen campaign assets are required'}
+ if($CampaignCold -or $RegisteredUiReads){New-Item -ItemType Directory -Path "$work/assets" | Out-Null}
+ if($CampaignCold){
+  foreach($asset in @(@($CampaignCold,'0'),@($CampaignVerified,'512'))){
+   if((Get-Item -LiteralPath $asset[0]).Length -gt 48KB){throw 'Campaign asset exceeds its bound'}
+   Copy-Item -LiteralPath $asset[0] -Destination "$work/assets/mt013-reads-$($asset[1]).json"
+  }
+ }
+ if($RegisteredUiReads){
+  if((Get-Item -LiteralPath $RegisteredUiReads).Length -gt 8192){throw 'UI asset exceeds its bound'}
+  Copy-Item -LiteralPath $RegisteredUiReads -Destination "$work/assets/mt013-ui-s21-reads.json"
+ }
  $text='package lab.kvalah.mt01; final class Enrollment {static final String PEER="'+$Msi+'", PIN="'+$pin+'", CONTEXT="'+$context+'";}'
  [IO.File]::WriteAllText("$work/Enrollment.java",$text)
  Copy-Item -LiteralPath "$app/Lab.java" -Destination "$work/Lab.java"
@@ -26,15 +41,8 @@ try {
  Invoke-LabTool 'jar' @('--create','--file','lab.jar','-C','classes','.')
  Invoke-LabTool 'java' @('-cp',"$buildTools/lib/d8.jar",'com.android.tools.r8.D8','--release','--min-api','29','--lib',$android,'--output','dex','lab.jar')
  Invoke-LabTool "$buildTools/aapt2.exe" @('link','-I',$android,'--manifest',"$app/AndroidManifest.xml",'-o','base.apk')
- @'
-import zipfile
-with zipfile.ZipFile('base.apk','a')as f:
- f.write('dex/classes.dex','classes.dex',zipfile.ZIP_STORED)
- name='lib/arm64-v8a/libkvmt.so'
- f.write(name,name,zipfile.ZIP_STORED)
-'@ | python -I -B -
- if($LASTEXITCODE){throw 'apk assembly'}
- Invoke-LabTool "$buildTools/zipalign.exe" @('-P','16','4','base.apk','aligned.apk')
+ Invoke-LabTool 'cargo' ($archive+@('pack',$work))
+ Invoke-LabTool "$buildTools/zipalign.exe" @('-P','16','4','unsigned.apk','aligned.apk')
  $store="$private/local-lab.p12"
  if(!(Test-Path $store)){
   $pwdBytes=[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
@@ -45,16 +53,5 @@ with zipfile.ZipFile('base.apk','a')as f:
  Invoke-LabTool 'java' @('-jar',"$buildTools/lib/apksigner.jar",'verify','--verbose','--print-certs','MT01.apk')
  Invoke-LabTool "$buildTools/zipalign.exe" @('-c','-P','16','4','MT01.apk')
  Invoke-LabTool "$buildTools/aapt.exe" @('dump','permissions','MT01.apk')
- @'
-import zipfile,hashlib,json
-from pathlib import Path
-p=Path("MT01.apk")
-with zipfile.ZipFile(p)as z:
- assert set(z.namelist())=={'classes.dex','lib/arm64-v8a/libkvmt.so','AndroidManifest.xml','resources.arsc','META-INF/MT-LAB.SF','META-INF/MT-LAB.EC','META-INF/MANIFEST.MF'} and not z.testzip()
- assert len(z.namelist())==7 and len(z.read('resources.arsc'))==40
- out=dict(size=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest(),entries={n:hashlib.sha256(z.read(n)).hexdigest()for n in z.namelist()})
- assert out['entries']['lib/arm64-v8a/libkvmt.so']==hashlib.sha256(Path('lib/arm64-v8a/libkvmt.so').read_bytes()).hexdigest()
- print(json.dumps(out))
-'@|python -I -B -
- if($LASTEXITCODE){throw 'verification'}
+ Invoke-LabTool 'cargo' ($archive+@('verify',$work))
 }finally{Pop-Location}

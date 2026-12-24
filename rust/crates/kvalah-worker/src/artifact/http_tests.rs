@@ -17,7 +17,7 @@ use kvalah_transport::{
     server::{Ingress, LocalServer, ServerCapacity},
     traffic::{Pacing, TrafficController},
 };
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     cell::{Cell, RefCell},
     io::Cursor,
@@ -33,29 +33,58 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-fn tls_material() -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>, String) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let result = std::process::Command::new("node")
-        .current_dir(root)
-        .args(["--input-type=module", "-e",
-            "import {makeCertificate} from './compute/coordinator/tls.mjs'; console.log(JSON.stringify(makeCertificate({days:2})))"])
-        .output().expect("Node is required for this HTTPS fixture");
-    assert!(result.status.success());
-    let fixture: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    let der = |name: &str| {
-        let payload = fixture[name]
-            .as_str()
-            .unwrap()
-            .lines()
-            .filter(|line| !line.starts_with("-----"))
-            .collect::<String>();
-        STANDARD.decode(payload).unwrap()
-    };
-    (
-        CertificateDer::from(der("cert")),
-        PrivatePkcs8KeyDer::from(der("key")),
-        fixture["fingerprint"].as_str().unwrap().into(),
+fn tls_material(root: &Path) -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
+    let executable = std::env::var_os("KVALAH_TEST_OPENSSL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            if let Some(program_files) = std::env::var_os("ProgramFiles") {
+                let bundled = PathBuf::from(program_files).join(r"Git\usr\bin\openssl.exe");
+                if bundled.is_file() {
+                    return bundled;
+                }
+            }
+            PathBuf::from("openssl")
+        });
+    std::fs::write(
+        root.join("tls-fixture.cnf"),
+        b"[req]\ndistinguished_name = subject\nprompt = no\nx509_extensions = leaf\n\
+          [subject]\nCN = Kvalah Worker loopback fixture\n\
+          [leaf]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n\
+          extendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost, IP:127.0.0.1\n",
     )
+    .unwrap();
+    let result = std::process::Command::new(executable)
+        .current_dir(root)
+        .args([
+            "req",
+            "-x509",
+            "-config",
+            "tls-fixture.cnf",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+            "-keyout",
+            "tls-key.pem",
+            "-outform",
+            "DER",
+            "-out",
+            "tls-leaf.der",
+        ])
+        .output()
+        .expect("OpenSSL is required for this HTTPS fixture");
+    assert!(
+        result.status.success(),
+        "OpenSSL could not issue the loopback test certificate"
+    );
+    let cert = std::fs::read(root.join("tls-leaf.der")).unwrap();
+    let pin = sha256(&cert).to_string();
+    let key = PrivateKeyDer::from_pem_file(root.join("tls-key.pem")).unwrap();
+    (CertificateDer::from(cert), key, pin)
 }
 
 fn assert_signed(request: &Request<Bytes>, device: &DeviceId, key: &PublicIdentity) {
@@ -114,7 +143,7 @@ fn hold_writer(worker: &Worker, fill: bool) -> (mpsc::Sender<()>, Vec<kvalah_sto
 }
 
 #[tokio::test]
-#[ignore = "uses repository Node runtime for an ephemeral pinned HTTPS fixture"]
+#[ignore = "uses OpenSSL to issue an ephemeral pinned loopback certificate"]
 async fn signed_common_get_preserves_authority_and_exact_charge() {
     let temp = kvalah_platform::private_tempdir().unwrap();
     let device: DeviceId = format!("dev-{}", "41".repeat(16)).parse().unwrap();
@@ -148,11 +177,11 @@ async fn signed_common_get_preserves_authority_and_exact_charge() {
     );
     let key = keys.identity().clone();
     let signer = device.clone();
-    let (cert, tls_key, pin) = tls_material();
+    let (cert, tls_key, pin) = tls_material(temp.path());
     let server = LocalServer::new(
         TcpListener::bind(("127.0.0.1", 0)).await.unwrap(),
         cert,
-        tls_key.into(),
+        tls_key,
         Limits::default(),
     )
     .unwrap()

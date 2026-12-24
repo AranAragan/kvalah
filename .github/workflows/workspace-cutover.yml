@@ -26,6 +26,9 @@ jobs:
       matrix:
         os: [windows-2025, macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ matrix.os == 'macos-26' && 'kvalah-hosted-mac-native-v1' || format('kvalah-hosted-verify-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.os) }}
+      queue: max
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
@@ -62,7 +65,7 @@ jobs:
           bash -n scripts/package-native-workspace-mac.sh
           bash -n scripts/sign-native-workspace-mac.sh
           bash -n scripts/owner-sign-native-workspace-mac.sh
-          node --test scripts/lab/registered-storage-evidence.test.mjs
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib registered_storage::tests
       - name: QA Runner fixture and compiler checks
         run: |
           if [ "$RUNNER_OS" = macOS ]; then

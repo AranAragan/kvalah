@@ -4,10 +4,7 @@ pub(crate) mod budget;
 mod domain;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod lab;
-#[cfg(all(
-    feature = "memory-transfer-lab",
-    any(test, windows, all(target_os = "macos", target_arch = "aarch64"))
-))]
+#[cfg(feature = "memory-transfer-lab")]
 pub(crate) mod lab_traffic;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod limits;
@@ -244,6 +241,11 @@ impl Lease {
         }
         self.fence.local_transfer_pid = None;
         write(&self.directory, &self.fence)
+    }
+
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    pub(crate) fn fence_generation(&self) -> u64 {
+        self.fence.generation
     }
 
     pub(crate) fn start_meter(&mut self) -> io::Result<()> {
@@ -525,7 +527,10 @@ impl WorkerPermit {
     }
 }
 
-#[cfg(all(windows, feature = "memory-transfer-lab"))]
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
 pub(crate) fn memory_idle_observation<T>(
     authority: &Directory,
     observe: impl FnOnce(u64) -> io::Result<T>,

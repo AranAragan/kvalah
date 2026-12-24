@@ -1,12 +1,15 @@
 package lab.kvalah.mt01;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
+import android.content.BroadcastReceiver;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
@@ -26,41 +29,93 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.AtomicFile;
+import android.util.Base64;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.Inet4Address;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.time.LocalDate;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
-/** One owner-approved, finite LAN transfer. No automatic restart. */
+/** Owner-approved, finite LAN transfers. No boot, wake or automatic restart. */
 public final class Lab extends Activity {
     private static final String START = "lab.kvalah.mt01.START";
     private static final String START_QUOTA = "lab.kvalah.mt01.START_QUOTA";
     private static final String STOP = "lab.kvalah.mt01.STOP";
-    private static final String READY = "Согласие нужно для каждой сессии";
-    private static volatile String status = READY;
+    private static final String CAMPAIGN = "lab.kvalah.mt01.CAMPAIGN";
+    private static final String CAMPAIGN_START = "lab.kvalah.mt01.CAMPAIGN_START";
+    private static final String CAMPAIGN_REFRESH = "lab.kvalah.mt01.CAMPAIGN_REFRESH";
+    private static final String USB = "lab.kvalah.mt01.USB";
+    private static final String SHORT = "lab.kvalah.mt01.SHORT_READ";
+    private static final String CACHE_QUALIFICATION = "lab.kvalah.mt01.CACHE_QUALIFICATION_V1";
+    private static final String UI_QUALIFICATION = "lab.kvalah.mt01.UI_QUALIFICATION_V1";
+    private static final String SHORT_GRANT = "mt013-short-reads.json";
+    private static final String QUALIFICATION_GRANT = "mt013-cache-qualification.json";
+    private static final String UI_READS = "mt013-ui-s21-reads.json";
+    private static final String UI_USED = "mt013-ui-qualification-used-v1";
+    private static final String UI_REGISTRATION =
+            "d5c5ab3718fd763364d80491ca00268338b3c91638f69373a356d273b1a58a2a";
+    private static final int UI_READ_COUNT = 105;
+    private static final long UI_WIRE_BOUND = (1L << 20) + (UI_READ_COUNT + 1L) * 6656;
+    enum UsbPurpose {
+        SERIES, CACHE_QUALIFICATION, UI_QUALIFICATION
+    }
+    private static final String READY = "Автозапуск выключен";
+    // Main looper only. No intent, saved state or previous service can arm this.
+    private static final Series series = new Series();
+    private static String activeRun;
+    private static volatile String listenerRun;
+    private static final int OUTCOME_LIMIT = 8192;
+    private static String readiness;
+    private String phonePin;
+    private static volatile String status = "Можно запустить один сеанс или разрешить серию";
     private static volatile String quotaStatus = "";
     private static volatile boolean running;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView message;
     private Button start;
     private Button quota;
+    private Button allowSeries;
+    private Button allowQualification;
+    private Button allowUiQualification;
+    private boolean uiReadAssetPresent;
+    private TextView seriesState;
     private TextView quotaMessage;
     private boolean identityReady;
+    private CampaignRequest proposal;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             message.setText(status);
-            start.setEnabled(identityReady && !running);
-            quota.setEnabled(identityReady && !running);
+            boolean armed = series.live(SystemClock.elapsedRealtime(), System.currentTimeMillis());
+            boolean idle = !running && series.pending == null;
+            start.setEnabled(identityReady && idle && !armed);
+            quota.setEnabled(identityReady && idle && !armed);
+            allowSeries.setEnabled(identityReady && idle && !armed && proposal == null);
+            allowQualification.setEnabled(allowSeries.isEnabled());
+            allowUiQualification.setEnabled(allowSeries.isEnabled() && uiReadAssetPresent && !uiConsumed(Lab.this));
+            String slots = series.purpose == UsbPurpose.SERIES
+                    ? "Разрешено MSI · коротких запусков " + (series.shortUsed ? 0 : 1)
+                        + " · полных " + (16 - series.campaigns)
+                    : (series.purpose == UsbPurpose.UI_QUALIFICATION ? "Проверка интерфейса" : "Проверка кэша")
+                        + " · запусков " + (series.shortUsed ? 0 : 1);
+            seriesState.setText(armed ? slots + " · осталось "
+                    + ((series.deadline - SystemClock.elapsedRealtime() + 59999) / 60000) + " мин."
+                    : READY);
             quotaMessage.setText(quotaStatus);
             quotaMessage.setVisibility(quotaStatus.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
             ui.postDelayed(this, 300);
@@ -71,11 +126,346 @@ public final class Lab extends Activity {
         return context.getNoBackupFilesDir();
     }
 
+    private static boolean uiConsumed(Context context) {
+        return new File(store(context), UI_USED).exists();
+    }
+
     private static Process child(Context context, String... args) throws IOException {
         String[] cmd = new String[args.length + 1];
         cmd[0] = new File(context.getApplicationInfo().nativeLibraryDir, "libkvmt.so").getPath();
         System.arraycopy(args, 0, cmd, 1, args.length);
         return new ProcessBuilder(cmd).directory(store(context)).redirectErrorStream(true).start();
+    }
+
+    private static byte[] readBounded(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[2048];
+        int next;
+        try (InputStream source = input) {
+            while ((next = source.read(buffer)) != -1) {
+                if (next > limit - output.size()) throw new IOException("campaign_file_bound");
+                output.write(buffer,0,next);
+            }
+        }
+        return output.toByteArray();
+    }
+
+    private static void writePrivate(Context context, String name, byte[] bytes) throws IOException {
+        AtomicFile file = new AtomicFile(new File(store(context),name));
+        FileOutputStream output = file.startWrite();
+        try {
+            output.write(bytes);
+            file.finishWrite(output);
+        } catch (IOException failed) {
+            file.failWrite(output);
+            throw failed;
+        }
+    }
+
+    private static final class CampaignRequest {
+        final String scope;
+        final String run;
+        final int cache;
+        final long expires;
+
+        CampaignRequest(Intent intent) throws IOException {
+            scope = intent.getStringExtra("mt013_scope");
+            run = intent.getStringExtra("mt013_run");
+            cache = intent.getIntExtra("mt013_cache",-1);
+            expires = intent.getLongExtra("mt013_expires_ms",0);
+            long now = System.currentTimeMillis();
+            if (scope == null || !scope.matches("[0-9a-f]{64}") || run == null || !run.matches("[0-9a-f]{16}")
+                    || (cache != 0 && cache != 512) || expires <= now || expires - now > 900_000) {
+                throw new IOException("campaign_scope");
+            }
+        }
+
+        void into(Intent intent) {
+            intent.putExtra("mt013_scope",scope).putExtra("mt013_run",run)
+                    .putExtra("mt013_cache",cache).putExtra("mt013_expires_ms",expires);
+        }
+    }
+
+    // A finite list of one-time permissions for this app process and this boot.
+    // Both clocks bound the window. Slots are consumed before service dispatch.
+    static final class Series {
+        static final long WINDOW_MS = 4 * 60 * 60 * 1000L;
+        private final java.util.Set<String> runs = new java.util.HashSet<>();
+        private final java.util.Set<String> scopes = new java.util.HashSet<>();
+        long deadline;
+        long wallEnd;
+        String pending;
+        int campaigns;
+        boolean shortUsed;
+        UsbPurpose purpose = UsbPurpose.SERIES;
+
+        void arm(long elapsed, long wall) {
+            arm(elapsed,wall,UsbPurpose.SERIES);
+        }
+
+        void arm(long elapsed, long wall, UsbPurpose requested) {
+            if (live(elapsed,wall) || pending != null) throw new IllegalStateException();
+            runs.clear();
+            scopes.clear();
+            deadline = Math.addExact(elapsed,WINDOW_MS);
+            wallEnd = Math.addExact(wall,WINDOW_MS);
+            shortUsed = false;
+            campaigns = 0;
+            purpose = requested;
+        }
+
+        void revoke() {
+            deadline = wallEnd = 0;
+            pending = null;
+        }
+
+        boolean live(long elapsed, long wall) {
+            if (deadline <= elapsed || elapsed < deadline - WINDOW_MS ||
+                    wallEnd <= wall || wall < wallEnd - WINDOW_MS) {
+                revoke();
+                return false;
+            }
+            return true;
+        }
+
+        boolean take(String run, String scope, long expires, long elapsed, long wall) {
+            return take(run,scope,expires,elapsed,wall,UsbPurpose.SERIES);
+        }
+
+        boolean take(String run, String scope, long expires, long elapsed, long wall, UsbPurpose requested) {
+            if (!live(elapsed,wall) || pending != null || run == null
+                    || !run.matches("[0-9a-f]{16}") || runs.contains(run)
+                    || purpose != requested || (requested == UsbPurpose.CACHE_QUALIFICATION && scope != null)
+                    || (requested == UsbPurpose.UI_QUALIFICATION
+                        && (scope == null || run.equals("0000000000000000")))) return false;
+            if (scope == null) {
+                if (shortUsed || expires != 0 || deadline - elapsed < 900_000 || wallEnd - wall < 900_000)
+                    return false;
+                shortUsed = true;
+            } else {
+                if (!scope.matches("[0-9a-f]{64}") || scopes.contains(scope)
+                        || expires <= wall || expires - wall > 900_000 || expires > wallEnd
+                        || expires - wall > deadline - elapsed) return false;
+                if (requested == UsbPurpose.UI_QUALIFICATION) {
+                    if (shortUsed) return false;
+                    shortUsed = true;
+                } else {
+                    if (campaigns >= 16) return false;
+                    campaigns++;
+                }
+                scopes.add(scope);
+            }
+            runs.add(run);
+            pending = run;
+            return true;
+        }
+
+        boolean permitsRefresh(String run, String active, String listening, long elapsed, long wall) {
+            return active != null && active.equals(run) && listening == null && pending == null
+                    && runs.contains(active) && purpose != UsbPurpose.CACHE_QUALIFICATION
+                    && live(elapsed,wall);
+        }
+
+        boolean accept(String run, long elapsed, long wall) {
+            return accept(run,elapsed,wall,UsbPurpose.SERIES);
+        }
+
+        boolean accept(String run, long elapsed, long wall, UsbPurpose requested) {
+            if (!live(elapsed,wall) || pending == null || !pending.equals(run)
+                    || purpose != requested) return false;
+            pending = null;
+            return true;
+        }
+    }
+
+    private static boolean unlocked(Context context) {
+        PowerManager power = context.getSystemService(PowerManager.class);
+        KeyguardManager keys = context.getSystemService(KeyguardManager.class);
+        return power != null && keys != null && power.isInteractive()
+                && !keys.isKeyguardLocked() && !keys.isDeviceLocked();
+    }
+
+    private void localSeriesConsent(UsbPurpose requested) {
+        if (running || !identityReady || proposal != null || !unlocked(this)) return;
+        boolean uiOnly = requested == UsbPurpose.UI_QUALIFICATION;
+        boolean cacheOnly = requested == UsbPurpose.CACHE_QUALIFICATION;
+        if (uiOnly && (!uiReadAssetPresent || uiConsumed(this))) return;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(uiOnly ? "Разрешить проверку интерфейса с MSI?"
+                        : cacheOnly ? "Разрешить проверку кэша с MSI?" : "Разрешить запуск с MSI?")
+                .setMessage((uiOnly
+                        ? "Один сеанс проверки интерфейса на 105 чтений. "
+                          + "Разрешение действует до 4 часов или до остановки приложения. "
+                          + "Сеанс длится до 15 минут. Для старта телефон должен быть разблокирован."
+                        : cacheOnly
+                        ? "Один лабораторный сеанс проверки кэша на 12 чтений. "
+                          + "Разрешение действует до 4 часов или до остановки приложения. "
+                          + "Сеанс длится до 15 минут. Для старта телефон должен быть разблокирован."
+                        : "Только для этой лаборатории на 4 часа или до остановки приложения. "
+                        + "Разрешить один короткий сеанс на 15 чтений и до 16 сеансов MT01.3 "
+                        + "с отдельной подписью MSI. До 15 минут каждый. Только чтение, без загрузки "
+                        + "новых фрагментов. Запуск возможен при разблокированном экране. "
+                        + "Кнопка «Остановить» отзывает всю серию.") + "\n\nMSI\n" + Enrollment.PIN)
+                .setNegativeButton("Отмена",null)
+                .setPositiveButton(requested == UsbPurpose.SERIES ? "Разрешить серию" : "Разрешить проверку",(d, which) -> {
+                    long now = SystemClock.elapsedRealtime(), wall = System.currentTimeMillis();
+                    if (!running && identityReady && proposal == null && unlocked(this)
+                            && !series.live(now,wall)
+                            && (!uiOnly || (uiReadAssetPresent && !uiConsumed(this)))) {
+                        series.arm(now,wall,requested);
+                        status = "Ожидание задания MSI";
+                    }
+                }).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+    }
+
+    private String savedOutcome(String run) {
+        if (run == null || !run.matches("[a-f0-9]{16}")) return null;
+        AtomicFile journal = new AtomicFile(new File(store(this), "session-outcome.json"));
+        try (FileInputStream input = journal.openRead()) {
+            byte[] bytes = readBounded(input,OUTCOME_LIMIT);
+            JSONObject row = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            String event = row.getString("event");
+            if (!run.equals(row.optString("run")) || !(event.equals("terminal") || event.equals("stopped")))
+                return null;
+            return Base64.encodeToString(bytes,Base64.NO_WRAP);
+        } catch (IOException | JSONException missing) {
+            return null;
+        }
+    }
+
+    private static String usbStartProof(Intent intent) {
+        String raw = intent.getStringExtra("mt013_start");
+        String encoded = intent.getStringExtra("mt013_start_b64");
+        if (encoded == null) return raw;
+        if (raw != null || encoded.length() > 14_668 || !encoded.matches("[A-Za-z0-9_-]+")) return null;
+        int flags = Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP;
+        try {
+            byte[] proof = Base64.decode(encoded, flags);
+            if (proof.length > 11_000 || !encoded.equals(Base64.encodeToString(proof, flags))) return null;
+            return new String(proof, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
+    // Only a visible, unlocked lab accepts management requests. The system checks
+    // the sender's permission. ADB never issues local consent or an MSI signature.
+    private final BroadcastReceiver controller = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            setResult(1,"refused",null);
+            if (!USB.equals(intent.getAction()) || !getPackageName().equals(intent.getPackage())
+                    || !hasWindowFocus() || !unlocked(Lab.this)) return;
+            String op = intent.getStringExtra("op");
+            String run = intent.getStringExtra("mt013_run");
+            long now = SystemClock.elapsedRealtime(), wall = System.currentTimeMillis();
+            boolean armed = series.live(now,wall);
+            if ("status".equals(op)) {
+                if (!identityReady) setResult(2,"checking",null);
+                else if (activeRun != null && activeRun.equals(run) && running && readiness != null)
+                    setResult(0,"ready_" + readiness,null);
+                else if (run != null && run.equals(listenerRun) && running)
+                    setResult(0,"listening_" + phonePin,null);
+                else {
+                    String finished = !running && series.pending == null && run != null ? savedOutcome(run) : null;
+                    if (finished != null) setResult(0,"terminal_" + finished,null);
+                    else {
+                        String prefix;
+                        if (running || series.pending != null) prefix = "busy_";
+                        else if (!armed) prefix = "consent_";
+                        else if (series.purpose == UsbPurpose.CACHE_QUALIFICATION) prefix = "qualarmed_";
+                        else if (series.purpose == UsbPurpose.UI_QUALIFICATION) prefix = "uiarmed_";
+                        else prefix = "armed_";
+                        setResult(0,prefix + phonePin,null);
+                    }
+                }
+                return;
+            }
+            if ("refresh-readiness".equals(op) && running && readiness != null
+                    && series.permitsRefresh(run,activeRun,listenerRun,now,wall)) {
+                startService(new Intent(Lab.this,SessionService.class).setAction(CAMPAIGN_REFRESH)
+                        .putExtra("usb_run",run));
+                setResult(0,"submitted",null);
+                return;
+            }
+            boolean start = ("start".equals(op) && series.purpose == UsbPurpose.SERIES)
+                    || ("start-ui".equals(op) && series.purpose == UsbPurpose.UI_QUALIFICATION);
+            if (start && armed && running && readiness != null
+                    && activeRun != null && activeRun.equals(run)) {
+                String token = usbStartProof(intent);
+                if (token == null || token.isEmpty() || token.length() > 11_000) return;
+                startService(new Intent(Lab.this,SessionService.class).setAction(CAMPAIGN_START)
+                        .putExtra("mt013_start",token).putExtra("usb_run",run));
+                setResult(0,"submitted",null);
+                return;
+            }
+            if (!identityReady || !armed || running || proposal != null) return;
+            try {
+                UsbPurpose requested = "prepare-ui".equals(op) ? UsbPurpose.UI_QUALIFICATION
+                        : "qualify-cache".equals(op) ? UsbPurpose.CACHE_QUALIFICATION : UsbPurpose.SERIES;
+                boolean small = requested == UsbPurpose.CACHE_QUALIFICATION || "short".equals(op);
+                if (!small && !"prepare".equals(op) && !"prepare-ui".equals(op)) return;
+                if (requested == UsbPurpose.UI_QUALIFICATION
+                        && (!uiReadAssetPresent || uiConsumed(Lab.this))) return;
+                CampaignRequest request = small ? null : new CampaignRequest(intent);
+                if (requested == UsbPurpose.UI_QUALIFICATION && (request == null || request.cache != 0))
+                    return;
+                Intent service = new Intent(Lab.this,SessionService.class)
+                        .setAction(requested == UsbPurpose.UI_QUALIFICATION ? UI_QUALIFICATION
+                                : requested == UsbPurpose.CACHE_QUALIFICATION ? CACHE_QUALIFICATION
+                                : small ? SHORT : CAMPAIGN);
+                if (request != null) request.into(service);
+                if (!series.take(run,small ? null : request.scope,small ? 0 : request.expires,now,wall,requested)) return;
+                service.putExtra("usb_run",run);
+                startForegroundService(service);
+                setResult(0,"submitted",null);
+            } catch (IOException | RuntimeException invalid) {
+                if (series.pending != null) series.revoke();
+            }
+        }
+    };
+
+    @Override protected void onResume() {
+        super.onResume();
+        registerReceiver(controller,new IntentFilter(USB),android.Manifest.permission.DUMP,null,
+                Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
+    }
+
+    @Override protected void onPause() {
+        unregisterReceiver(controller);
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (isFinishing()) series.revoke();
+        super.onDestroy();
+    }
+
+    private void management(Intent intent) {
+        if (intent == null) return;
+        if (intent.hasExtra("mt013_start")) {
+            String token = intent.getStringExtra("mt013_start");
+            if (running && activeRun == null && token != null && token.length() <= 11_000) {
+                startService(new Intent(this,SessionService.class).setAction(CAMPAIGN_START)
+                        .putExtra("mt013_start",token));
+            }
+        } else if (intent.hasExtra("mt013_scope") && !running
+                && !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+            try {
+                proposal = new CampaignRequest(intent);
+                start.setText("Разрешить одну сессию MT01.3");
+            } catch (IOException invalid) {
+                status = "Некорректное назначение MT01.3.";
+                proposal = null;
+                start.setText("Разрешить одну сессию");
+            }
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        management(intent);
     }
 
     private TextView line(LinearLayout box, String text, int size) {
@@ -120,14 +510,38 @@ public final class Lab extends Activity {
         Button off = new Button(this);
         off.setText("Остановить");
         box.addView(off);
+        allowSeries = new Button(this);
+        allowSeries.setText("Автозапуск с MSI · 4 часа");
+        allowSeries.setEnabled(false);
+        allowSeries.setFilterTouchesWhenObscured(true);
+        allowSeries.setOnClickListener(v -> localSeriesConsent(UsbPurpose.SERIES));
+        box.addView(allowSeries);
+        allowQualification = new Button(this);
+        allowQualification.setText("Автозапуск с MSI · одна проверка кэша");
+        allowQualification.setEnabled(false);
+        allowQualification.setFilterTouchesWhenObscured(true);
+        allowQualification.setOnClickListener(v -> localSeriesConsent(UsbPurpose.CACHE_QUALIFICATION));
+        box.addView(allowQualification);
+        allowUiQualification = new Button(this);
+        allowUiQualification.setText("Автозапуск с MSI · одна проверка интерфейса");
+        allowUiQualification.setEnabled(false);
+        allowUiQualification.setFilterTouchesWhenObscured(true);
+        allowUiQualification.setOnClickListener(v -> localSeriesConsent(UsbPurpose.UI_QUALIFICATION));
+        try (InputStream asset = getAssets().open(UI_READS)) {
+            uiReadAssetPresent = asset.read() >= 0;
+        } catch (IOException missing) {
+            uiReadAssetPresent = false;
+        }
+        if (uiReadAssetPresent) box.addView(allowUiQualification);
+        seriesState = line(box,READY,14);
         message = line(box, READY, 16);
         quotaMessage = line(box, "", 14);
         quotaMessage.setVisibility(android.view.View.GONE);
-        if (!running && status.equals(READY)) {
+        if (!running && !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
             AtomicFile journal = new AtomicFile(new File(directory, "session-outcome.json"));
             try {
                 byte[] bytes = journal.readFully();
-                if (bytes.length > 2048) throw new IOException();
+                if (bytes.length > OUTCOME_LIMIT) throw new IOException();
                 JSONObject savedRun = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
                 JSONObject savedQuota = savedRun.optJSONObject("quota");
                 if (savedQuota != null) quotaStatus = savedQuota.toString();
@@ -146,10 +560,13 @@ public final class Lab extends Activity {
             }
         }
         off.setOnClickListener(v -> {
+            series.revoke();
             if (running) startService(new Intent(this, SessionService.class).setAction(STOP));
+            else status = "Автозапуск отозван";
         });
-        start.setOnClickListener(v -> approve(START));
+        start.setOnClickListener(v -> approve(proposal == null ? START : CAMPAIGN));
         quota.setOnClickListener(v -> approve(START_QUOTA));
+        management(getIntent());
         new Thread(() -> {
             try {
                 Process process = child(this, new File(directory, "identity.pk8").exists() ? "pin" : "init");
@@ -163,6 +580,7 @@ public final class Lab extends Activity {
                 }
                 runOnUiThread(() -> {
                     pin.setText("Отпечаток S21\n" + verified);
+                    phonePin = verified;
                     identityReady = true;
                 });
             } catch (Exception unavailable) {
@@ -172,11 +590,16 @@ public final class Lab extends Activity {
     }
 
     private void approve(String action) {
-        if (!identityReady || running) return;
+        if (!identityReady || running || series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) return;
         try {
             status = "Ожидание запуска Kvalah";
             quotaStatus = "";
-            startForegroundService(new Intent(this, SessionService.class).setAction(action));
+            Intent intent = new Intent(this, SessionService.class).setAction(action);
+            if (CAMPAIGN.equals(action)) {
+                if (proposal == null || proposal.expires <= System.currentTimeMillis()) return;
+                proposal.into(intent);
+            }
+            startForegroundService(intent);
             start.setEnabled(false);
             quota.setEnabled(false);
         } catch (RuntimeException blocked) {
@@ -194,110 +617,113 @@ public final class Lab extends Activity {
         super.onStop();
     }
 
-    // Physical QA has a smaller ceiling inside the same daily budget. A
-    // byte recorded by QA still spends the ordinary allowance exactly once.
-    static final class TrafficAccount {
-        static final long DAILY_BYTES = 1_024_000_000L;
-        static final long SESSION_BYTES = (1L << 20) + (65_536L * (2 * 3_072 + 512));
-        static final long QA_BYTES = 262_144;
-        private static final long SESSION_MS = 900_000;
-        long day;
-        long used;
-        long held;
-        long deadline;
-        long qaUsed;
-        boolean qaHeld;
-
-        void validate() throws IOException {
-            if (day <= 0 || used < 0 || used > DAILY_BYTES || held < 0 || held > used
-                    || qaUsed < 0 || qaUsed > QA_BYTES || qaUsed > used
-                    || (held == 0 && (deadline != 0 || qaHeld))
-                    || (held > 0 && deadline <= 0) || (qaHeld && held > qaUsed)) {
-                throw new IOException("traffic_budget");
-            }
-        }
-
-        private void roll(long today) throws IOException {
-            if (today < day) throw new IOException("traffic_budget");
-            if (today > day) {
-                day = today;
-                used = held;
-                qaUsed = qaHeld ? held : 0;
-            }
-        }
-
-        long reserve(long today, long now, boolean qa) throws IOException {
-            if (held > 0 && now < deadline) throw new IOException("traffic_budget");
-            roll(today);
-            long available = Math.min(SESSION_BYTES, DAILY_BYTES - used);
-            if (qa) available = Math.min(available, QA_BYTES - qaUsed);
-            if (available <= 0) throw new IOException("traffic_quota");
-            held = available;
-            qaHeld = qa;
-            deadline = now + SESSION_MS;
-            used += held;
-            if (qa) qaUsed += held;
-            validate();
-            return held;
-        }
-
-        void finish(long today, long reservation, long measured, boolean qa) throws IOException {
-            if (held == 0 || held != reservation || qaHeld != qa || measured < -1 || measured > held) {
-                throw new IOException("traffic_budget");
-            }
-            roll(today);
-            if (measured >= 0) {
-                used -= held - measured;
-                if (qa) qaUsed -= held - measured;
-            }
-            held = deadline = 0;
-            qaHeld = false;
-            validate();
-        }
-    }
-
-    // The service keeps a precharged bound across process or pipe loss.
+    // Android owns the AtomicFile lifecycle. The packaged Rust binary evaluates
+    // each transition from the exact persisted bytes.
     private static final class TrafficBudget {
+        private static final class Evaluation {
+            final JSONObject reply;
+            final String original;
+            final long day;
+            final long started;
+
+            Evaluation(JSONObject reply, String original, long day, long started) {
+                this.reply = reply;
+                this.original = original;
+                this.day = day;
+                this.started = started;
+            }
+        }
+
+        private static final class Persisted {
+            final Evaluation evaluation;
+            final String snapshot;
+            final long time;
+
+            Persisted(Evaluation evaluation, String snapshot) {
+                this.evaluation = evaluation;
+                this.snapshot = snapshot;
+                time = SystemClock.elapsedRealtime();
+            }
+
+            JSONObject evidence() throws Exception {
+                return new JSONObject().put("day", evaluation.day)
+                        .put("started_ms", evaluation.started).put("durable_ms", time)
+                        .put("before", evaluation.original == null ? JSONObject.NULL : evaluation.original)
+                        .put("after", snapshot);
+            }
+        }
+
+        private final Context context;
         private final AtomicFile journal;
-        private TrafficAccount account;
+        private JSONObject account;
+        private long qaLimit;
+        private Persisted reserved;
+        private Persisted settled;
+        private long reservationWallMs;
+        private long requestedBytes;
+        private boolean qaReservation;
 
         TrafficBudget(Context context) {
+            this.context = context;
             journal = new AtomicFile(new File(store(context), "traffic-budget-v1.json"));
         }
 
-        private TrafficAccount load() throws Exception {
-            TrafficAccount result = new TrafficAccount();
-            try {
-                byte[] raw = journal.readFully();
-                if (raw.length > 1024) throw new IOException("traffic_budget");
-                JSONObject row = new JSONObject(new String(raw, StandardCharsets.UTF_8));
-                result.day = row.getLong("day");
-                result.used = row.getLong("used");
-                result.held = row.getLong("held");
-                result.deadline = row.getLong("deadline");
-                if (row.has("qa_used") != row.has("qa_held")) throw new IOException("traffic_budget");
-                if (row.has("qa_used")) result.qaUsed = row.getLong("qa_used");
-                if (row.has("qa_held")) result.qaHeld = row.getBoolean("qa_held");
-                result.validate();
+        private String load() throws IOException {
+            try (FileInputStream input = journal.openRead()) {
+                return new String(readBounded(input,1024), StandardCharsets.UTF_8);
             } catch (FileNotFoundException absent) {
                 if (journal.getBaseFile().exists()) throw absent;
+                return null;
             }
-            return result;
         }
 
-        private void commit(TrafficAccount next) throws Exception {
-            byte[] raw = new JSONObject().put("day", next.day).put("used", next.used)
-                    .put("held", next.held).put("deadline", next.deadline)
-                    .put("qa_used", next.qaUsed).put("qa_held", next.qaHeld)
+        private Evaluation exchange(JSONObject operation, String expected) throws Exception {
+            long measuredAt = SystemClock.elapsedRealtime();
+            String stored = load();
+            long day = LocalDate.now().toEpochDay();
+            byte[] request = new JSONObject()
+                    .put("ledger_json",stored == null ? JSONObject.NULL : stored)
+                    .put("day",day).put("operation",operation)
                     .toString().getBytes(StandardCharsets.UTF_8);
+            Process calculator = child(context,"android-quota-account");
+            try {
+                try (java.io.OutputStream input = calculator.getOutputStream()) {
+                    input.write(request);
+                }
+                if (!calculator.waitFor(2,TimeUnit.SECONDS) || calculator.exitValue() != 0) {
+                    throw new IOException("traffic_budget");
+                }
+                JSONObject reply = new JSONObject(new String(
+                        readBounded(calculator.getInputStream(),4096), StandardCharsets.UTF_8));
+                qaLimit = reply.getLong("qa_limit");
+                if (qaLimit <= 0) throw new IOException("traffic_budget");
+                if ("reserved".equals(expected)) account = reply.optJSONObject("before");
+                String result = reply.getString("result");
+                if (result.equals(expected)) return new Evaluation(reply,stored,day,measuredAt);
+                if ("denied".equals(result) && "traffic_quota".equals(reply.optString("error"))) {
+                    throw new IOException("traffic_quota");
+                }
+                throw new IOException("traffic_budget");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("traffic_budget",interrupted);
+            } finally {
+                if (calculator.isAlive()) calculator.destroyForcibly();
+            }
+        }
+
+        private String commit(JSONObject next) throws Exception {
+            byte[] raw = next.toString().getBytes(StandardCharsets.UTF_8);
             FileOutputStream output = journal.startWrite();
             try {
                 output.write(raw);
                 journal.finishWrite(output);
-                if (!java.util.Arrays.equals(journal.readFully(), raw)) {
+                byte[] persisted = journal.readFully();
+                if (!java.util.Arrays.equals(persisted,raw)) {
                     throw new IOException("traffic_budget");
                 }
                 account = next;
+                return new String(persisted, StandardCharsets.UTF_8);
             } catch (Exception failed) {
                 journal.failWrite(output);
                 throw failed;
@@ -305,26 +731,48 @@ public final class Lab extends Activity {
         }
 
         long reserve(boolean qa) throws Exception {
-            account = load();
-            TrafficAccount next = load();
-            long held = next.reserve(LocalDate.now().toEpochDay(), System.currentTimeMillis(), qa);
-            commit(next);
-            return held;
+            return reserve(qa,0);
+        }
+
+        long available() throws Exception {
+            return exchange(new JSONObject().put("kind","available")
+                    .put("now_ms",System.currentTimeMillis()),"available").reply.getLong("bytes");
+        }
+
+        long reserve(boolean qa, long exact) throws Exception {
+            long now = System.currentTimeMillis();
+            Evaluation outcome = exchange(new JSONObject().put("kind","reserve")
+                    .put("now_ms",now).put("qa",qa).put("exact",exact),"reserved");
+            long bytes = outcome.reply.getLong("bytes");
+            reserved = new Persisted(outcome,commit(outcome.reply.getJSONObject("ledger")));
+            reservationWallMs = now;
+            requestedBytes = exact;
+            qaReservation = qa;
+            return bytes;
         }
 
         void finish(long reservation, long measured, boolean qa) throws Exception {
-            TrafficAccount next = load();
-            next.finish(LocalDate.now().toEpochDay(), reservation, measured, qa);
-            commit(next);
+            Evaluation outcome = exchange(new JSONObject().put("kind","finish")
+                    .put("reservation",reservation).put("measured",measured).put("qa",qa),"finished");
+            settled = new Persisted(outcome,commit(outcome.reply.getJSONObject("ledger")));
+        }
+
+        JSONObject primaryEvidence() throws Exception {
+            if (reserved == null) return null;
+            return new JSONObject().put("schema",1).put("qa",qaReservation)
+                    .put("requested_bytes",requestedBytes).put("reserve_wall_ms",reservationWallMs)
+                    .put("reserve",reserved.evidence())
+                    .put("settlement",settled == null ? JSONObject.NULL : settled.evidence());
         }
 
         JSONObject qaReceipt(String event, String reason, long reservation, long measured) throws Exception {
             if (account == null) return null;
-            return new JSONObject().put("event", event).put("reason", reason)
-                    .put("limit", TrafficAccount.QA_BYTES).put("reserved", reservation)
-                    .put("measured", measured < 0 ? JSONObject.NULL : measured)
-                    .put("used", account.qaUsed).put("held", account.qaHeld ? account.held : 0)
-                    .put("daily_used", account.used).put("day", account.day);
+            return new JSONObject().put("event",event).put("reason",reason)
+                    .put("limit",qaLimit).put("reserved",reservation)
+                    .put("measured",measured < 0 ? JSONObject.NULL : measured)
+                    .put("used",account.getLong("qa_used"))
+                    .put("held",account.getBoolean("qa_held") ? account.getLong("held") : 0)
+                    .put("daily_used",account.getLong("used")).put("day",account.getLong("day"));
         }
     }
 
@@ -349,10 +797,23 @@ public final class Lab extends Activity {
         private long wireBytes;
         private boolean duplicateWire;
         private volatile String nativeReason = "";
+        private volatile JSONObject nativeWireReceipt;
+        private volatile boolean ambiguousWireReceipt;
+        private volatile String socketStage = "";
+        private long commandWallMs;
         private String stopReason = "";
         private long started;
         private long lastHeartbeat;
         private int startId;
+        private CampaignRequest campaign;
+        private String campaignGeneration;
+        private long campaignWire;
+        private boolean observingCampaign;
+        private boolean checkingStart;
+        private boolean readyForStart;
+        private boolean transferStarted;
+        private boolean shortRead;
+        private UsbPurpose usbPurpose;
 
         private String allowed(boolean initial) throws IOException {
             Network actual = connection.getActiveNetwork();
@@ -411,6 +872,14 @@ public final class Lab extends Activity {
                         requestStop("session_deadline");
                         return;
                     }
+                    if (activeRun != null && !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+                        requestStop("series_deadline");
+                        return;
+                    }
+                    if (campaign != null && System.currentTimeMillis() >= campaign.expires) {
+                        requestStop("campaign_deadline");
+                        return;
+                    }
                     String measured = allowed(false);
                     Process child = endpoint;
                     if (child != null && child.isAlive()) {
@@ -452,11 +921,16 @@ public final class Lab extends Activity {
         }
 
         // A single atomic record contains counters and stop reasons only.
-        private void record(String event, int exit) {
+        private boolean record(String event, int exit) {
             AtomicFile journal = new AtomicFile(new File(store(this), "session-outcome.json"));
             FileOutputStream out = null;
             try {
                 JSONObject row = new JSONObject().put("event", event)
+                        .put("run", activeRun == null ? JSONObject.NULL : activeRun)
+                        .put("command_wall_ms", commandWallMs)
+                        .put("socket_stage", socketStage)
+                        .put("native_wire_receipt", ambiguousWireReceipt || nativeWireReceipt == null
+                                ? JSONObject.NULL : nativeWireReceipt)
                         .put("elapsed_realtime_ms", SystemClock.elapsedRealtime())
                         .put("started_ms", started).put("last_heartbeat_ms", lastHeartbeat)
                         .put("exit", exit).put("reason", stopReason).put("native_reason", nativeReason)
@@ -465,17 +939,29 @@ public final class Lab extends Activity {
                 JSONObject quota = qa && traffic != null
                         ? traffic.qaReceipt(event, stopReason, reservation, duplicateWire ? -1 : wireBytes) : null;
                 if (quota != null) row.put("quota", quota);
+                JSONObject primary = traffic == null ? null : traffic.primaryEvidence();
+                if (primary != null) row.put("quota_primary", primary);
+                byte[] bytes = row.toString().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > OUTCOME_LIMIT) throw new IOException("session_outcome_bound");
                 out = journal.startWrite();
-                out.write(row.toString().getBytes(StandardCharsets.UTF_8));
+                out.write(bytes);
                 journal.finishWrite(out);
+                out = null;
+                if (!java.util.Arrays.equals(journal.readFully(),bytes)) {
+                    throw new IOException("session_outcome_readback");
+                }
                 if (quota != null) quotaStatus = quota.toString();
+                return true;
             } catch (Exception failed) {
                 if (out != null) journal.failWrite(out);
                 android.util.Log.w("KvalahMT01", "Could not persist session outcome");
+                return false;
             }
         }
 
         private void requestStop(String reason) {
+            series.revoke();
+            readiness = null;
             if (closing) return;
             closing = true;
             stopReason = reason;
@@ -484,6 +970,7 @@ public final class Lab extends Activity {
             if (child != null) stopEndpoint(child);
             status = "Остановка · " + reason;
             record("stop_requested", -1);
+            if (campaign != null && !transferStarted) finishTransfer(-1);
         }
 
         private void stopEndpoint(Process child) {
@@ -510,7 +997,10 @@ public final class Lab extends Activity {
             Process process = null;
             try {
                 if (closing) return;
-                process = child(this, "serve", local + ":45891",
+                String mode = usbPurpose == UsbPurpose.UI_QUALIFICATION ? "serve-ui-qualification"
+                        : usbPurpose == UsbPurpose.CACHE_QUALIFICATION ? "serve-cache-qualification"
+                        : shortRead ? "serve-short-read" : campaign == null ? "serve" : "serve-campaign";
+                process = child(this, mode, local + ":45891",
                         Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT, Long.toString(reservation));
                 endpoint = process;
                 if (closing) {
@@ -521,9 +1011,15 @@ public final class Lab extends Activity {
                         new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = reader.readLine()) != null) {
-                        if (line.startsWith("{") && line.length() < 320) {
+                        if (line.startsWith("{") && line.length() <= 4096) {
                             JSONObject observed = new JSONObject(line);
-                            if (observed.has("native_stop")) {
+                            if (observed.has("native_wire_receipt")) {
+                                ambiguousWireReceipt |= nativeWireReceipt != null;
+                                nativeWireReceipt = observed.getJSONObject("native_wire_receipt");
+                            } else if (observed.has("socket_stage")) {
+                                socketStage = observed.getString("socket_stage");
+                                listenerRun = !closing && "listening".equals(socketStage) ? activeRun : null;
+                            } else if (observed.has("native_stop")) {
                                 nativeReason = observed.getString("native_stop");
                             } else if (observed.optBoolean("wire_closed")) {
                                 long rx = observed.getLong("wire_rx");
@@ -551,6 +1047,190 @@ public final class Lab extends Activity {
             }
         }
 
+        private void prepareShort(String run) throws Exception {
+            // The first 15 S21 misses in the signed cold plan are the [1,2,3] probe.
+            // Native code separately pins the exact ordered list before binding.
+            JSONArray cold = new JSONArray(new String(readBounded(getAssets().open(
+                    "mt013-reads-0.json"),48*1024),StandardCharsets.UTF_8));
+            if (cold.length() != 449) throw new IOException("short_reads");
+            JSONArray reads = new JSONArray();
+            if (usbPurpose == UsbPurpose.CACHE_QUALIFICATION) {
+                java.util.Set<String> unique = new java.util.LinkedHashSet<>();
+                for (int i=0; i<15; ++i) unique.add(cold.getString(i));
+                if (unique.size() != 12) throw new IOException("qualification_reads");
+                for (String id: unique) reads.put(id);
+            } else {
+                for (int i=0; i<15; ++i) reads.put(cold.getString(i));
+            }
+            JSONObject grant = new JSONObject().put("run",run).put("reads",reads);
+            if (usbPurpose == UsbPurpose.CACHE_QUALIFICATION) grant.put("role","s21").put("cache_qualification",1);
+            byte[] raw = grant.toString().getBytes(StandardCharsets.UTF_8);
+            writePrivate(this,shortGrantName(),raw);
+        }
+
+        private String shortGrantName() {
+            if (usbPurpose == UsbPurpose.CACHE_QUALIFICATION) return QUALIFICATION_GRANT;
+            return SHORT_GRANT;
+        }
+
+        private boolean uiQualification() {
+            return usbPurpose == UsbPurpose.UI_QUALIFICATION;
+        }
+
+        private String armedFile() {
+            return uiQualification() ? "mt013-ui-armed.json" : "mt013-armed.json";
+        }
+
+        private String startFile() {
+            return uiQualification() ? "mt013-ui-start.json" : "mt013-start.json";
+        }
+
+        private void armCampaign(CampaignRequest request) throws Exception {
+            boolean uiOnly = uiQualification();
+            if (uiOnly && (request.cache != 0 || uiConsumed(this))) {
+                throw new IOException("ui_qualification_unavailable");
+            }
+            String asset = uiOnly ? UI_READS : "mt013-reads-" + request.cache + ".json";
+            JSONArray reads = new JSONArray(new String(readBounded(getAssets().open(asset),
+                    uiOnly ? 8192 : 48 * 1024), StandardCharsets.UTF_8));
+            int count = uiOnly ? UI_READ_COUNT : request.cache == 0 ? 449 : 114;
+            if (reads.length() != count) throw new IOException("campaign_reads");
+            campaignWire = uiOnly ? UI_WIRE_BOUND : (1L << 20) + (reads.length() + 1L) * 6656;
+            long observedAt = System.currentTimeMillis();
+            if (!unlocked(this)) throw new IOException("campaign_keyguard");
+            allowed(false);
+            long available = traffic.available();
+            if (available < campaignWire) throw new IOException("traffic_quota");
+            long token = new SecureRandom().nextLong();
+            if (token == 0) throw new IOException("campaign_generation");
+            JSONObject grant = new JSONObject().put("run",request.run).put("role","s21")
+                    .put("reads",reads);
+            if (uiOnly) grant.put("ui_qualification",UI_REGISTRATION);
+            else grant.put("cache",request.cache);
+            campaignGeneration = Long.toUnsignedString(token);
+            JSONObject armed = new JSONObject().put("scope",request.scope).put("generation",campaignGeneration)
+                    .put("grant",grant).put("expires_ms",request.expires).put("remaining_bytes",available);
+            writePrivate(this,armedFile(),armed.toString().getBytes(StandardCharsets.UTF_8));
+            observeCampaign(request,observedAt,available);
+        }
+
+        private void refreshCampaign(String run) {
+            long observedAt = System.currentTimeMillis();
+            if (!running || closing || campaign == null || observingCampaign || checkingStart || transferStarted
+                    || observedAt >= campaign.expires || !series.permitsRefresh(
+                            run,activeRun,listenerRun,SystemClock.elapsedRealtime(),observedAt)) return;
+            try {
+                if (!unlocked(this)) throw new IOException("campaign_keyguard");
+                allowed(false);
+                observeCampaign(campaign,observedAt,null);
+            } catch (IOException denied) {
+                requestStop("campaign_observation");
+            }
+        }
+
+        private void observeCampaign(CampaignRequest request, long observedAt, Long initialAvailable) {
+            final boolean uiOnly = uiQualification();
+            final String generation = campaignGeneration;
+            final long requiredWire = campaignWire;
+            final TrafficBudget account = traffic;
+            observingCampaign = true;
+            readyForStart = false;
+            readiness = null;
+            new Thread(() -> {
+                String signed = null;
+                try {
+                    long available = initialAvailable == null ? account.available() : initialAvailable;
+                    if (available < requiredWire) throw new IOException("traffic_quota");
+                    Process proof = child(this,uiOnly ? "ui-mobile-ready" : "campaign-mobile-ready",
+                            generation,Long.toString(observedAt),Long.toString(available));
+                    if (!proof.waitFor(5,TimeUnit.SECONDS)) {
+                        proof.destroyForcibly();
+                    } else if (proof.exitValue() == 0) {
+                        String observed = new String(readBounded(proof.getInputStream(),4096),
+                                StandardCharsets.UTF_8).trim();
+                        new JSONObject(observed);
+                        signed = observed;
+                    }
+                } catch (Exception failed) {
+                    android.util.Log.w("KvalahMT01","Campaign observation refused");
+                }
+                final String observed = signed;
+                main.post(() -> {
+                    if (!running || closing || campaign != request) return;
+                    observingCampaign = false;
+                    if (observed == null || !unlocked(this) || (activeRun != null &&
+                            !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis()))) {
+                        requestStop("campaign_observation");
+                        return;
+                    }
+                    readyForStart = true;
+                    status = uiOnly ? "Проверка интерфейса. Ожидание допуска MSI"
+                            : "Согласие MT01.3 выдано. Ожидание допуска MSI";
+                    if (initialAvailable != null) record("campaign_ready",-1);
+                    if (activeRun == null) android.util.Log.i("KvalahMT013Ready",observed);
+                    else readiness = Base64.encodeToString(observed.getBytes(StandardCharsets.UTF_8),Base64.NO_WRAP);
+                });
+            }, "mt013-observe").start();
+        }
+
+        private void startCampaign(String token) {
+            if (!running || closing || !readyForStart || checkingStart || transferStarted || campaign == null ||
+                    token == null || token.length() > 11_000) return;
+            final CampaignRequest request = campaign;
+            try {
+                byte[] seal = Base64.decode(token,Base64.NO_WRAP);
+                if (seal.length == 0 || seal.length > 8192 ||
+                        !Base64.encodeToString(seal,Base64.NO_WRAP).equals(token)) {
+                    throw new IOException("campaign_start_encoding");
+                }
+                writePrivate(this,startFile(),seal);
+            } catch (IOException | IllegalArgumentException failed) {
+                requestStop("campaign_start_encoding");
+                return;
+            }
+            checkingStart = true;
+            readiness = null;
+            final boolean uiOnly = uiQualification();
+            new Thread(() -> {
+                boolean verified = false;
+                try {
+                    Process verifier = child(this,uiOnly ? "ui-mobile-check" : "campaign-mobile-check",
+                            Enrollment.PIN,Long.toString(campaignWire));
+                    if (verifier.waitFor(5,TimeUnit.SECONDS)) verified = verifier.exitValue() == 0;
+                    else verifier.destroyForcibly();
+                } catch (Exception failed) {
+                    android.util.Log.w("KvalahMT01","Campaign start proof refused");
+                }
+                final boolean accepted = verified;
+                main.post(() -> {
+                    checkingStart = false;
+                    if (!running || closing || campaign != request) return;
+                    if (!accepted) {
+                        requestStop("campaign_start_refused");
+                        return;
+                    }
+                    try {
+                        if (!unlocked(this) || (activeRun != null &&
+                                !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis()))) {
+                            throw new IOException("campaign_keyguard");
+                        }
+                        allowed(false);
+                        if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
+                        reservation = traffic.reserve(false,campaignWire);
+                        if (!record("started",-1)) {
+                            wireBytes = 0;
+                            requestStop("session_start_evidence");
+                            return;
+                        }
+                        transferStarted = true;
+                        new Thread(this::runTransfer,"mt013-transfer").start();
+                    } catch (Exception refused) {
+                        requestStop("campaign_start_admission");
+                    }
+                });
+            }, "mt013-authorize").start();
+        }
+
         private void finishTransfer(int exit) {
             endpoint = null;
             stopSignalled = null;
@@ -573,9 +1253,22 @@ public final class Lab extends Activity {
             }
             boolean clean = exit == 0 && !closing && nativeTerminal && wireBytes >= 0
                     && !duplicateWire && stopReason.isEmpty();
+            if (!record(clean ? "terminal" : "stopped", exit)) {
+                clean = false;
+                stopReason = "session_outcome_evidence";
+            }
             status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
                     + (stopReason.isEmpty() ? "" : " · " + stopReason);
-            record(clean ? "terminal" : "stopped", exit);
+            if (!clean || usbPurpose != UsbPurpose.SERIES || (series.shortUsed && series.campaigns == 16)) series.revoke();
+            if (shortRead) new AtomicFile(new File(store(this),shortGrantName())).delete();
+            readiness = null;
+            listenerRun = null;
+            activeRun = null;
+            if (campaign != null) {
+                new AtomicFile(new File(store(this),armedFile())).delete();
+                new AtomicFile(new File(store(this),startFile())).delete();
+            }
+            campaign = null;
             stopForeground(STOP_FOREGROUND_REMOVE);
             running = false;
             stopSelf(startId);
@@ -586,21 +1279,63 @@ public final class Lab extends Activity {
         @Override public int onStartCommand(Intent intent, int flags, int id) {
             startId = id;
             String action = intent == null ? null : intent.getAction();
+            String usbRun = intent == null ? null : intent.getStringExtra("usb_run");
+            if (CAMPAIGN_REFRESH.equals(action)) {
+                if (!running) stopSelf(id);
+                else refreshCampaign(usbRun);
+                return START_NOT_STICKY;
+            }
+            if (CAMPAIGN_START.equals(action)) {
+                if (!running) stopSelf(id);
+                else if (java.util.Objects.equals(activeRun,usbRun)) startCampaign(intent.getStringExtra("mt013_start"));
+                return START_NOT_STICKY;
+            }
             if (STOP.equals(action)) {
+                series.revoke();
                 if (running) requestStop("local_stop"); else stopSelf(id);
                 return START_NOT_STICKY;
             }
-            if (!START.equals(action) && !START_QUOTA.equals(action)) {
+            if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action)
+                    && !SHORT.equals(action) && !CACHE_QUALIFICATION.equals(action)
+                    && !UI_QUALIFICATION.equals(action)) {
                 if (!running) stopSelf(id);
                 return START_NOT_STICKY;
             }
             if (running) return START_NOT_STICKY;
+            usbPurpose = UI_QUALIFICATION.equals(action) ? UsbPurpose.UI_QUALIFICATION
+                    : CACHE_QUALIFICATION.equals(action) ? UsbPurpose.CACHE_QUALIFICATION : UsbPurpose.SERIES;
+            shortRead = usbPurpose == UsbPurpose.CACHE_QUALIFICATION || SHORT.equals(action);
+            if (shortRead || uiQualification() || usbRun != null) {
+                if ((!shortRead && !uiQualification() && !CAMPAIGN.equals(action)) || !unlocked(this)
+                        || (usbPurpose == UsbPurpose.UI_QUALIFICATION && uiConsumed(this))
+                        || !series.accept(usbRun,SystemClock.elapsedRealtime(),System.currentTimeMillis(),usbPurpose)) {
+                    series.revoke();
+                    stopSelf(id);
+                    return START_NOT_STICKY;
+                }
+                activeRun = usbRun;
+            } else if (series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+                stopSelf(id);
+                return START_NOT_STICKY;
+            }
+            readiness = null;
             qa = START_QUOTA.equals(action);
+            campaign = null;
+            campaignGeneration = null;
+            observingCampaign = false;
+            checkingStart = false;
+            readyForStart = false;
+            transferStarted = false;
             traffic = null;
             closing = false;
             stopReason = "";
             nativeReason = "";
             nativeTerminal = false;
+            nativeWireReceipt = null;
+            ambiguousWireReceipt = false;
+            socketStage = "";
+            listenerRun = null;
+            commandWallMs = System.currentTimeMillis();
             reservation = 0;
             wireBytes = -1;
             duplicateWire = false;
@@ -614,10 +1349,22 @@ public final class Lab extends Activity {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                 else startForeground(NOTIFICATION, notification());
                 String measured = allowed(true);
-                if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 traffic = new TrafficBudget(this);
+                if (CAMPAIGN.equals(action) || uiQualification()) {
+                    campaign = new CampaignRequest(intent);
+                    if (usbRun != null && !usbRun.equals(campaign.run)) throw new IOException("campaign_run");
+                    armCampaign(campaign);
+                    running = true;
+                    status = measured + "\nПроверка готовности MT01.3";
+                    watchdog.post(pulse);
+                    return START_NOT_STICKY;
+                }
+                if (shortRead) prepareShort(usbRun);
+                if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 try {
-                    reservation = traffic.reserve(qa);
+                    if (shortRead) reservation = traffic.reserve(false,(1L << 20)
+                            + (usbPurpose == UsbPurpose.CACHE_QUALIFICATION ? 13L : 16L) * 6656);
+                    else reservation = traffic.reserve(qa);
                 } catch (IOException denied) {
                     throw new IOException("traffic_quota".equals(denied.getMessage())
                             ? "traffic_quota" : "traffic_budget", denied);
@@ -626,13 +1373,16 @@ public final class Lab extends Activity {
                 }
                 running = true;
                 status = measured + "\n" + last;
-                record("started", -1);
+                if (!record("started",-1)) {
+                    wireBytes = 0;
+                    throw new IOException("session_start_evidence");
+                }
                 new Thread(this::runTransfer, "mt01-transfer").start();
                 watchdog.post(pulse);
             } catch (IOException blocked) {
                 stopReason = blocked.getMessage();
                 finishTransfer(-1);
-            } catch (RuntimeException blocked) {
+            } catch (Exception blocked) {
                 stopReason = "foreground_or_telemetry_denied";
                 finishTransfer(-1);
             }

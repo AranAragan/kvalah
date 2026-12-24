@@ -283,10 +283,17 @@ mod native {
         pub fn path(&self) -> &std::path::Path {
             &self.path
         }
+
+        /// Remove the owned directory and report any cleanup failure.
+        pub fn close(mut self) -> io::Result<()> {
+            std::fs::remove_dir_all(mem::take(&mut self.path))
+        }
     }
     impl Drop for PrivateDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            if !self.path.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
         }
     }
     pub fn private_tempdir() -> io::Result<PrivateDir> {
