@@ -996,7 +996,8 @@ fn inspect(
     {
         Ok(()) => Verification {
             verified: true,
-            reason: "five original Stop acknowledgements match their scope and timestamps".into(),
+            reason: "five original Stop ACKs and their persisted QPC records match their scope"
+                .into(),
         },
         Err(error) => Verification {
             verified: false,

@@ -474,6 +474,7 @@ struct Events {
     terminal: Option<Value>,
     witness: Option<FragmentRead>,
     response_progress: Option<u64>,
+    response_qpc: Option<u64>,
     response_observations: usize,
     transcript: Vec<Value>,
 }
@@ -493,6 +494,22 @@ impl Events {
             let run = plan.fragment.run();
             let observed = value["elapsed_ns"].as_u64().ok_or_else(invalid)?;
             let bytes = value["application_bytes"].as_u64().ok_or_else(invalid)?;
+            let received_qpc = appcontainer::monotonic_ns()?;
+            let qpc = value["qpc_ns"].as_u64();
+            require(
+                self.response_observations == 0 || self.response_qpc.is_some() == qpc.is_some(),
+                "fragment receiver mixed response clock formats",
+            )?;
+            if !value["qpc_ns"].is_null() || self.response_qpc.is_some() {
+                let at = qpc.ok_or_else(invalid)?;
+                let earliest = ready["ready_qpc_ns"].as_u64().ok_or_else(invalid)?;
+                require(
+                    earliest <= at
+                        && at <= received_qpc
+                        && self.response_qpc.is_none_or(|prior| prior <= at),
+                    "fragment response QPC differs from the supervised receiver lifetime",
+                )?;
+            }
             let (phase, allowed) = match self.response_observations {
                 0 => ("authenticated_request_flushed", 0..=0),
                 1 => ("reply_head_read", 1..=2),
@@ -515,6 +532,7 @@ impl Events {
             )?;
             self.response_observations += 1;
             self.response_progress = Some(observed);
+            self.response_qpc = qpc;
             eprintln!(
                 "{}",
                 json!({
@@ -522,6 +540,7 @@ impl Events {
                     "provider":plan.fragment.planned_role(),
                     "generation":generation,"run":run,"observation":value,
                     "boot_ms":kvalah_platform::kernel_uptime_ms(),
+                    "supervisor_received_qpc_ns":received_qpc,
                 }),
             );
             return Ok(());

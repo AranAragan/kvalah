@@ -12,6 +12,8 @@ pub struct AckAnchor {
     pub config: String,
     pub consent: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -28,6 +30,21 @@ struct Ack {
     revocation_persisted: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AckClock {
+    pub schema: u8,
+    pub clock: String,
+    pub generation: String,
+    pub config: String,
+    pub consent: String,
+    pub ack_sha256: String,
+    pub ingress_qpc_ns: String,
+    pub persisted_qpc_ns: String,
+}
+
+pub const ACK_CLOCK: &str = "windows-qpc-ns";
+
 #[derive(Serialize)]
 pub struct ReviewedAck {
     pub phase: String,
@@ -35,10 +52,52 @@ pub struct ReviewedAck {
     pub sha256: String,
     pub ingress_ms: u64,
     pub ack_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<AckClock>,
 }
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
+}
+
+fn expected_ack_phase(phase: &str) -> Option<&'static str> {
+    match phase {
+        "before-owner" => Some("before-dispatch"),
+        "before-first-byte" | "partial-frame" => Some("page-preparation"),
+        "isolated-loading" | "executing" => Some("dispatched"),
+        _ => None,
+    }
+}
+
+impl AckClock {
+    pub fn check(
+        &self,
+        generation: &str,
+        config: &str,
+        consent: &str,
+        ack: &str,
+    ) -> io::Result<()> {
+        let qpc = |raw: &str| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0 && value.to_string() == raw)
+        };
+        if self.schema != 1
+            || self.clock != ACK_CLOCK
+            || self.generation != generation
+            || self.config != config
+            || self.consent != consent
+            || self.ack_sha256 != ack
+            || qpc(&self.ingress_qpc_ns)
+                .zip(qpc(&self.persisted_qpc_ns))
+                .is_none_or(|(ingress, persisted)| ingress > persisted)
+        {
+            return Err(invalid(
+                "Stop QPC record differs from the original persisted ACK",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Binds each summary row to the first persisted ACK for its own consent.
@@ -103,6 +162,8 @@ pub fn verify(
                     ack.phase_observed.as_str(),
                     "before-dispatch" | "page-preparation" | "dispatched"
                 )
+                || (anchor.clock_sha256.is_some()
+                    && expected_ack_phase(phase) != Some(ack.phase_observed.as_str()))
                 || ack.ingress_ms > ack.ack_ms
                 || attempt["stop_ms"] != ack.ingress_ms
                 || attempt["ack_ms"] != ack.ack_ms
@@ -111,12 +172,32 @@ pub fn verify(
                     "Stop ACK disagrees with the first observed request for {phase}"
                 )));
             }
+            let clock = if let Some(expected) = &anchor.clock_sha256 {
+                let member = format!("mt01-stop-clock-{}.json", anchor.generation);
+                let raw = read(&member)?;
+                if hex(&hash(&raw)) != *expected {
+                    return Err(invalid(format!(
+                        "primary Stop QPC record changed for {phase}"
+                    )));
+                }
+                let clock: AckClock = serde_json::from_slice(&raw)?;
+                clock.check(
+                    &anchor.generation,
+                    &anchor.config,
+                    &anchor.consent,
+                    &anchor.sha256,
+                )?;
+                Some(clock)
+            } else {
+                None
+            };
             Ok(ReviewedAck {
                 phase: anchor.phase.clone(),
                 generation: anchor.generation.clone(),
                 sha256: anchor.sha256.clone(),
                 ingress_ms: ack.ingress_ms,
                 ack_ms: ack.ack_ms,
+                clock,
             })
         })
         .collect()
@@ -142,7 +223,7 @@ mod tests {
             let bytes = serde_json::to_vec(&json!({
                 "schema":1,"generation":generation,"config":config,"consent":consent,
                 "clock":"windows-kernel-uptime-ms","ingress_ms":stop,"ack_ms":ack,
-                "phase_observed":"dispatched","revocation_persisted":true
+                "phase_observed":expected_ack_phase(phase),"revocation_persisted":true
             }))?;
             anchors.push(AckAnchor {
                 phase: phase.into(),
@@ -150,6 +231,7 @@ mod tests {
                 config,
                 consent,
                 sha256: hex(&hash(&bytes)),
+                clock_sha256: None,
             });
             receipts.insert(format!("mt01-stop-ack-{generation}.json"), bytes);
             attempts
@@ -184,6 +266,66 @@ mod tests {
             })
             .is_err()
         );
+        anchors[0].sha256 = hex(&hash(&receipts["mt01-stop-ack-1.json"]));
+        for anchor in &mut anchors {
+            let clock = AckClock {
+                schema: 1,
+                clock: ACK_CLOCK.into(),
+                generation: anchor.generation.clone(),
+                config: anchor.config.clone(),
+                consent: anchor.consent.clone(),
+                ack_sha256: anchor.sha256.clone(),
+                ingress_qpc_ns: "100".into(),
+                persisted_qpc_ns: "200".into(),
+            };
+            let raw = serde_json::to_vec(&clock)?;
+            anchor.clock_sha256 = Some(hex(&hash(&raw)));
+            receipts.insert(format!("mt01-stop-clock-{}.json", anchor.generation), raw);
+        }
+        let read = |name: &str| {
+            receipts
+                .get(name)
+                .cloned()
+                .ok_or_else(|| invalid("missing test receipt"))
+        };
+        let verified = verify(&document, &anchors, read)?;
+        assert_eq!(
+            verified.iter().filter(|row| row.clock.is_some()).count(),
+            STOP_PHASES.len()
+        );
+        assert!(
+            verify(&document, &anchors, |name| {
+                if name == "mt01-stop-clock-1.json" {
+                    return Err(invalid("first QPC record lost"));
+                }
+                read(name)
+            })
+            .is_err()
+        );
+        let name = "mt01-stop-clock-1.json";
+        let good: Value = serde_json::from_slice(&read(name)?)?;
+        for (field, substitute) in [
+            ("ack_sha256", json!("f".repeat(64))),
+            ("generation", json!("2")),
+            ("persisted_qpc_ns", json!("99")),
+            ("ingress_qpc_ns", json!("0100")),
+        ] {
+            let mut changed = good.clone();
+            changed[field] = substitute;
+            let raw = serde_json::to_vec(&changed)?;
+            anchors[0].clock_sha256 = Some(hex(&hash(&raw)));
+            assert!(
+                verify(&document, &anchors, |member| {
+                    if member == name {
+                        Ok(raw.clone())
+                    } else {
+                        read(member)
+                    }
+                })
+                .is_err(),
+                "{field}"
+            );
+        }
         Ok(())
     }
 }

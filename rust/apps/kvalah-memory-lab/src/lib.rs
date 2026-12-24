@@ -504,10 +504,14 @@ struct FragmentObservation<'a> {
 impl FragmentObservation<'_> {
     fn record(&self, output: &mut impl Write, phase: &str, bytes: usize) -> io::Result<()> {
         let at = u64::try_from(self.started.elapsed().as_nanos()).map_err(io::Error::other)?;
+        #[cfg(windows)]
+        let qpc = Some(kvalah_platform::appcontainer::monotonic_ns()?);
+        #[cfg(not(windows))]
+        let qpc: Option<u64> = None;
         let record = json!({
             "fragment_response_progress":phase,
             "pid":std::process::id(),"run":self.run,"generation":self.generation,
-            "sequence":0,"elapsed_ns":at,"application_bytes":bytes,
+            "sequence":0,"elapsed_ns":at,"application_bytes":bytes,"qpc_ns":qpc,
         });
         writeln!(output, "{record}")
             .and_then(|_| output.flush())

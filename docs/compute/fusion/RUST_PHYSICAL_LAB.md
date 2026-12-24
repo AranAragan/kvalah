@@ -436,6 +436,15 @@ steps. It records an execution timeout only with an assigned runner, a primary
 job log and a cancelled step. Each diagnosis carries the attempt and the
 annotation digest. Missing or conflicting annotations leave the cause open.
 
+Keep the first native `mt01-stop-ack-<generation>.json` and
+`mt01-stop-clock-<generation>.json` together. The second file binds the
+command ingress and the observation after the original ACK was persisted on
+Windows QPC. Replay returns the original time when the record exists. A
+missing first record stays missing. The receiver records its request flush
+and actual header and body reads on the same clock. These files still
+require the phase, terminal outcome, settlement, release and readmission
+witnesses for Stop acceptance.
+
 The protected fragment receiver uses a dedicated native Desktop worker as the
 parent of the AppContainer helper. It rechecks the enrolled generation, recipe
 and consumed marker, then holds the pinned helper image through process creation.

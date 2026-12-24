@@ -1863,9 +1863,7 @@ fn request_stop(
     ui_probe: bool,
 ) -> io::Result<Value> {
     let ingress_ms = kvalah_platform::kernel_uptime_ms();
-    let ingress_qpc = ui_probe
-        .then(|| kvalah_platform::appcontainer::monotonic_ns().ok())
-        .flatten();
+    let ingress_qpc = kvalah_platform::appcontainer::monotonic_ns().ok();
     let previous = lab::check(path, config, scope, true)?;
     let _lock = transition_lock(profile)?;
     let session = lab::check(path, config, scope, true)?;
@@ -1913,21 +1911,27 @@ fn request_stop(
                 eprintln!("Stop acknowledgement capture failed: {error}");
                 None
             });
+    let clock = acknowledgement.as_deref().and_then(|ack| {
+        stop_clock(profile, &session, config, ack, ingress_qpc, duplicate).unwrap_or_else(|error| {
+            eprintln!("Stop acknowledgement clock capture failed: {error}");
+            None
+        })
+    });
     let mut response = json!({
         "generation": generation,
         "observed": observed,
         "already_requested": duplicate,
         "acknowledgement_sha256": acknowledgement,
     });
-    if ui_probe {
-        if duplicate || acknowledgement.is_none() {
-            return Err(io::Error::other("UI Stop did not produce the original ACK"));
-        }
-        let ingress =
-            ingress_qpc.ok_or_else(|| io::Error::other("UI Stop has no native ingress clock"))?;
-        response["native_ingress_qpc_ns"] = json!(ingress.to_string());
-        response["ack_persisted_qpc_ns"] =
-            json!(kvalah_platform::appcontainer::monotonic_ns()?.to_string());
+    if ui_probe && (duplicate || clock.is_none()) {
+        return Err(io::Error::other(
+            "UI Stop did not produce the original timed ACK",
+        ));
+    }
+    if let Some((clock, digest)) = clock {
+        response["native_ingress_qpc_ns"] = json!(clock.ingress_qpc_ns);
+        response["ack_persisted_qpc_ns"] = json!(clock.persisted_qpc_ns);
+        response["ack_clock_sha256"] = json!(digest);
     }
     Ok(response)
 }
@@ -1973,6 +1977,46 @@ fn stop_observation(
     Ok(Some(lab::digest(&raw)))
 }
 
+fn stop_clock(
+    profile: &Directory,
+    session: &lab::Session,
+    config: &str,
+    ack: &str,
+    ingress_qpc: Option<u64>,
+    duplicate: bool,
+) -> io::Result<Option<(kvalah_memory_lab::stop_evidence::AckClock, String)>> {
+    use kvalah_memory_lab::stop_evidence::{ACK_CLOCK, AckClock};
+    let generation = session.generation.to_string();
+    let member = format!("mt01-stop-clock-{generation}.json");
+    let (record, raw) = if duplicate {
+        let Some(raw) = profile.read(&member, 8192).map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let record: AckClock = serde_json::from_slice(&raw)?;
+        record.check(&generation, config, &session.receipt, ack)?;
+        (record, raw)
+    } else {
+        let Some(ingress) = ingress_qpc else {
+            return Ok(None);
+        };
+        let record = AckClock {
+            schema: 1,
+            clock: ACK_CLOCK.into(),
+            generation: generation.clone(),
+            config: config.into(),
+            consent: session.receipt.clone(),
+            ack_sha256: ack.into(),
+            ingress_qpc_ns: ingress.to_string(),
+            persisted_qpc_ns: kvalah_platform::appcontainer::monotonic_ns()?.to_string(),
+        };
+        record.check(&generation, config, &session.receipt, ack)?;
+        let raw = serde_json::to_vec(&record)?;
+        profile.create(&member, &raw).map_err(io::Error::other)?;
+        (record, raw)
+    };
+    Ok(Some((record, lab::digest(&raw))))
+}
+
 #[cfg(test)]
 #[test]
 fn stop_ack_replay_preserves_first_time_and_cannot_reconstruct_a_lost_record() -> io::Result<()> {
@@ -1996,6 +2040,17 @@ fn stop_ack_replay_preserves_first_time_and_cannot_reconstruct_a_lost_record() -
         stop_observation(&dir, &session, "fixture", 99, "terminal", true)?
     );
     assert!(stop_observation(&dir, &session, "different", 99, "terminal", true).is_err());
+
+    let ack = original.ok_or_else(invalid)?;
+    let at = kvalah_platform::appcontainer::monotonic_ns()?;
+    assert!(stop_clock(&dir, &session, "fixture", &ack, Some(at), true)?.is_none());
+    let (clock, digest) =
+        stop_clock(&dir, &session, "fixture", &ack, Some(at), false)?.ok_or_else(invalid)?;
+    assert_eq!(clock.ingress_qpc_ns, at.to_string());
+    let (_, replayed) =
+        stop_clock(&dir, &session, "fixture", &ack, None, true)?.ok_or_else(invalid)?;
+    assert_eq!(replayed, digest);
+    assert!(stop_clock(&dir, &session, "fixture", "other-ack", None, true).is_err());
     Ok(())
 }
 

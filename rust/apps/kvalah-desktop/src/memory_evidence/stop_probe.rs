@@ -49,6 +49,17 @@ pub(crate) fn primary_acknowledgements(
     if &declared != expected {
         return Err(invalid("Stop ACK anchors differ from the admitted build"));
     }
+    let missing_clock: Vec<_> = expected
+        .iter()
+        .filter(|entry| entry.clock_sha256.is_none())
+        .map(|entry| entry.phase.as_str())
+        .collect();
+    if !missing_clock.is_empty() {
+        return Err(invalid(format!(
+            "primary Stop acknowledgement clock missing for {}",
+            missing_clock.join(", ")
+        )));
+    }
     let document = load("stop")?;
     let primary = evidence
         .child("stop-acks", false)
