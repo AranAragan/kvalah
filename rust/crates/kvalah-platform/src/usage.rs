@@ -82,10 +82,7 @@ pub fn process_usage() -> io::Result<ProcessUsage> {
 pub fn process_usage() -> io::Result<ProcessUsage> {
     use windows_sys::Win32::{
         Foundation::FILETIME,
-        System::{
-            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-            Threading::{GetCurrentProcess, GetProcessTimes},
-        },
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
     };
     // SAFETY: a current-process pseudo-handle is always valid in this process.
     let h = unsafe { GetCurrentProcess() };
@@ -97,18 +94,36 @@ pub fn process_usage() -> io::Result<ProcessUsage> {
     if unsafe { GetProcessTimes(h, &mut created, &mut ended, &mut kernel, &mut user) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let memory = windows_memory_counters()?;
+    let units = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Ok(ProcessUsage {
+        cpu_us: (units(kernel) + units(user)) / 10,
+        peak_rss_bytes: memory.PeakWorkingSetSize as u64,
+    })
+}
+
+#[cfg(windows)]
+pub fn current_process_working_set() -> io::Result<u64> {
+    Ok(windows_memory_counters()?.WorkingSetSize as u64)
+}
+
+#[cfg(windows)]
+fn windows_memory_counters()
+-> io::Result<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    // SAFETY: the pseudo-handle refers to the currently executing process.
+    let process = unsafe { GetCurrentProcess() };
     let mut m = PROCESS_MEMORY_COUNTERS {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
     };
     let size = m.cb;
     // SAFETY: m is writable and cb is its actual byte capacity.
-    if unsafe { K32GetProcessMemoryInfo(h, &mut m, size) } == 0 {
+    if unsafe { K32GetProcessMemoryInfo(process, &mut m, size) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let units = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    Ok(ProcessUsage {
-        cpu_us: (units(kernel) + units(user)) / 10,
-        peak_rss_bytes: m.PeakWorkingSetSize as u64,
-    })
+    Ok(m)
 }

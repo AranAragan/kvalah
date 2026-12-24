@@ -43,6 +43,8 @@ mod listener_identity;
 pub use listener_identity::windows_process_generation;
 pub use listener_identity::{ListenerProcess, local_connection, local_listener};
 mod usage;
+#[cfg(windows)]
+pub use usage::current_process_working_set;
 pub use usage::process_has_exited;
 pub use usage::{ProcessUsage, process_usage};
 #[cfg(unix)]
