@@ -15,7 +15,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/2\0";
 const OBSERVATION: &[u8] = b"KVALAH/MT01/current-readiness/1\0";
-const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/1\0";
+const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/2\0";
+const MAX_OBSERVATION_AGE_MS: u64 = 5_000;
 const UI_MOBILE_START: &[u8] = b"KVALAH/MT013/ui-mobile-start/1\0";
 pub(crate) const ANDROID_WIRE_TRACE: &[u8] = b"KVALAH/MT013/android-wire-trace/1\0";
 pub const PROTOCOL_DOCUMENT: &str =
@@ -62,6 +63,8 @@ pub struct MobileStart {
     pub generation: String,
     pub read_grant: String,
     pub expires_ms: u64,
+    pub issued_ms: u64,
+    pub fresh_until_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -94,18 +97,52 @@ pub(super) fn sign_payload(
     })?)
 }
 
+fn wall_time_ms() -> io::Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| bad())?;
+    u64::try_from(now.as_millis()).map_err(|_| bad())
+}
+
 pub fn issue_mobile_start(start: &MobileStart, pin: &str) -> io::Result<Vec<u8>> {
-    check(valid_generation(&start.generation))?;
+    start.validate(wall_time_ms()?)?;
     sign_payload(MOBILE_START, start, pin)
 }
 
-pub fn mobile_start(raw: &[u8], pin: &str) -> io::Result<MobileStart> {
+pub fn mobile_start(raw: &[u8], pin: &str, now_ms: u64) -> io::Result<MobileStart> {
     let seal: Signed = serde_json::from_slice(raw)?;
-    Ok(serde_json::from_slice(&signed_payload(
-        &seal,
-        pin,
-        MOBILE_START,
-    )?)?)
+    let start: MobileStart = serde_json::from_slice(&signed_payload(&seal, pin, MOBILE_START)?)?;
+    start.validate(now_ms)?;
+    Ok(start)
+}
+
+impl MobileStart {
+    fn validate(&self, now_ms: u64) -> io::Result<()> {
+        check_start_scope(&self.scope, &self.generation, &self.read_grant)?;
+        check_start_time(self.issued_ms, self.fresh_until_ms, self.expires_ms, now_ms)
+    }
+}
+
+fn check_start_scope(scope: &str, generation: &str, read_grant: &str) -> io::Result<()> {
+    check(valid_generation(generation))?;
+    for value in [scope, read_grant] {
+        check(hex(&parse_id(value)?) == value)?;
+    }
+    Ok(())
+}
+
+fn check_start_time(
+    issued_ms: u64,
+    fresh_until_ms: u64,
+    expires_ms: u64,
+    now_ms: u64,
+) -> io::Result<()> {
+    check(
+        issued_ms <= now_ms
+            && now_ms <= fresh_until_ms
+            && fresh_until_ms - issued_ms <= MAX_OBSERVATION_AGE_MS
+            && fresh_until_ms < expires_ms,
+    )
 }
 
 /// A qualification token authorizes its own start boundary only while the
@@ -114,16 +151,13 @@ pub fn ui_mobile_start(raw: &[u8], pin: &str, now_ms: u64) -> io::Result<UiMobil
     let seal: Signed = serde_json::from_slice(raw)?;
     let start: UiMobileStart =
         serde_json::from_slice(&signed_payload(&seal, pin, UI_MOBILE_START)?)?;
-    check(
-        valid_generation(&start.generation)
-            && start.issued_ms <= now_ms
-            && now_ms <= start.fresh_until_ms
-            && start.fresh_until_ms - start.issued_ms <= 5000
-            && start.fresh_until_ms < start.expires_ms,
+    check_start_scope(&start.scope, &start.generation, &start.read_grant)?;
+    check_start_time(
+        start.issued_ms,
+        start.fresh_until_ms,
+        start.expires_ms,
+        now_ms,
     )?;
-    for value in [&start.scope, &start.read_grant] {
-        check(hex(&parse_id(value)?) == *value)?;
-    }
     Ok(start)
 }
 
@@ -336,11 +370,7 @@ pub struct LocalObservation<'a> {
 /// This API uses only the existing current-directory identity. It neither grants
 /// a session nor exports the identity's private key.
 pub fn sign_local_observation(sample: LocalObservation<'_>) -> io::Result<Vec<u8>> {
-    let observed_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| bad())?
-        .as_millis();
-    let observed_ms = u64::try_from(observed_ms).map_err(|_| bad())?;
+    let observed_ms = wall_time_ms()?;
     check(
         valid_generation(sample.generation)
             && sample.expires_ms > observed_ms
@@ -447,6 +477,7 @@ fn verify_observations(
     let evidence: Readiness = serde_json::from_slice(raw)?;
     check(evidence.schema == 1 && evidence.observations.len() == Role::ALL.len())?;
     let mut mobile = None;
+    let mut fresh_until_ms = expires_ms - 1;
     for signed in &evidence.observations {
         // The untrusted role selects only a previously enrolled pin. Its content is
         // used solely after verification against that pinned device identity.
@@ -460,7 +491,7 @@ fn verify_observations(
                 && row.resource_holder.is_none()
                 && row.observed_ms >= issued_ms
                 && row.observed_ms <= now_ms
-                && now_ms - row.observed_ms <= 5000
+                && now_ms - row.observed_ms <= MAX_OBSERVATION_AGE_MS
                 && row.expires_ms > now_ms
                 && row.expires_ms <= expires_ms
                 && row.planned_bytes == Some(device.planned_bytes)
@@ -474,17 +505,23 @@ fn verify_observations(
         } else {
             check(row.debt_percent_ms.is_none())?;
         }
+        fresh_until_ms = fresh_until_ms
+            .min(row.observed_ms.saturating_add(MAX_OBSERVATION_AGE_MS))
+            .min(row.expires_ms - 1);
         if row.role == Role::S21 {
-            mobile = Some(MobileStart {
-                scope: scope.clone(),
-                generation: row.generation,
-                read_grant: row.read_grant.ok_or_else(bad)?,
-                expires_ms: row.expires_ms,
-            });
+            mobile = Some(row);
         }
     }
     check(devices.is_empty())?;
-    mobile.ok_or_else(bad)
+    let row = mobile.ok_or_else(bad)?;
+    Ok(MobileStart {
+        scope,
+        generation: row.generation,
+        read_grant: row.read_grant.ok_or_else(bad)?,
+        expires_ms: row.expires_ms,
+        issued_ms: now_ms,
+        fresh_until_ms,
+    })
 }
 
 #[cfg(test)]
@@ -555,6 +592,72 @@ mod tests {
     }
 
     #[test]
+    fn expired_admission_refuses_android_listener_before_bind() -> io::Result<()> {
+        use kvalah_transport::duplex::{DeliveryEvent, Pair, WireQuota};
+        use std::{cell::RefCell, net::Ipv4Addr};
+
+        let random = SystemRandom::new();
+        let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let raw = EcdsaKeyPair::generate_pkcs8(algorithm, &random).map_err(|_| bad())?;
+        let signer =
+            EcdsaKeyPair::from_pkcs8(algorithm, raw.as_ref(), &random).map_err(|_| bad())?;
+        let certificate = crate::identity::certificate(&signer)?;
+        let pin = hex(&hash(&certificate));
+        let quota = WireQuota::new(512)?;
+        let steps = RefCell::new(Vec::new());
+        let mut checks = 0;
+        let result = Pair::accept_bounded_observed(
+            "192.168.254.1:45891".parse().unwrap(),
+            Ipv4Addr::new(192, 168, 254, 2),
+            certificate,
+            raw.as_ref().to_vec(),
+            &pin,
+            (
+                &mut || {
+                    checks += 1;
+                    if checks == 1 {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                },
+                quota.clone(),
+            ),
+            &|event| {
+                let DeliveryEvent::Stage(stage) = event else {
+                    panic!("expired start reached transport");
+                };
+                assert_ne!(stage, "bind", "expired start reached the bind boundary");
+                steps.borrow_mut().push(stage);
+            },
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(checks, 2);
+        assert_eq!(steps.into_inner(), ["tls_identity", "tls_server_config"]);
+        assert_eq!(quota.traffic(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn phone_campaign_refuses_signed_start_without_observation_window() -> io::Result<()> {
+        let (certificate, signer) = signing_key()?;
+        let pin = hex(&hash(&certificate));
+        let v1 = serde_json::json!({
+            "scope": "4".repeat(64),
+            "generation": "21",
+            "read_grant": "5".repeat(64),
+            "expires_ms": 90_000,
+        });
+        let old_domain = b"KVALAH/MT013/mobile-start/1\0";
+        let seal = serde_json::to_vec(&signed(old_domain, &v1, &certificate, &signer)?)?;
+        assert!(mobile_start(&seal, &pin, 14_000).is_err());
+        let missing_window =
+            serde_json::to_vec(&signed(MOBILE_START, &v1, &certificate, &signer)?)?;
+        assert!(mobile_start(&missing_window, &pin, 14_000).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn phone_ui_token_requires_its_own_domain_and_current_observations() -> io::Result<()> {
         let (certificate, signer) = signing_key()?;
         let (foreign, _) = signing_key()?;
@@ -577,7 +680,7 @@ mod tests {
         assert!(ui_mobile_start(&good, &pin, 17_001).is_err());
         assert!(ui_mobile_start(&good, &pin, 12_999).is_err());
         assert!(ui_mobile_start(&good, &hex(&hash(&foreign)), 14_000).is_err());
-        assert!(mobile_start(&good, &pin).is_err());
+        assert!(mobile_start(&good, &pin, 14_000).is_err());
         let wrong_domain = encode(MOBILE_START, &start)?;
         assert!(ui_mobile_start(&wrong_domain, &pin, 14_000).is_err());
         let too_long = UiMobileStart {
@@ -680,7 +783,37 @@ mod tests {
             };
             verify_readiness(&assembled, &grant, &build, expected(), 14_000)
         };
-        perform(&|_| {}, None)?;
+        let current = perform(&|_| {}, None)?;
+        assert_eq!(current.issued_ms, 14_000);
+        assert_eq!(current.fresh_until_ms, 18_000);
+        let oldest = perform(
+            &|row| {
+                if row.role == Role::Rog {
+                    row.observed_ms = 11_000;
+                }
+            },
+            None,
+        )?;
+        assert_eq!(oldest.fresh_until_ms, 16_000);
+        let soonest = perform(
+            &|row| {
+                if row.role == Role::Mac {
+                    row.expires_ms = 14_400;
+                }
+            },
+            None,
+        )?;
+        assert_eq!(soonest.fresh_until_ms, 14_399);
+        assert_eq!(soonest.expires_ms, 90_000);
+        let (cert, signer) = &keys[&Role::Msi];
+        let start = serde_json::to_vec(&signed(MOBILE_START, &oldest, cert, signer)?)?;
+        let pin_msi = &pins[&Role::Msi];
+        assert!(mobile_start(&start, pin_msi, 13_999).is_err());
+        assert!(mobile_start(&start, pin_msi, 14_000).is_ok());
+        assert!(mobile_start(&start, pin_msi, 16_000).is_ok());
+        assert!(mobile_start(&start, pin_msi, 16_001).is_err());
+        assert!(mobile_start(&start, &pins[&Role::S21], 14_000).is_err());
+        assert!(ui_mobile_start(&start, pin_msi, 14_000).is_err());
         for role in Role::ALL {
             assert!(perform(&|_| {}, Some(role)).is_err());
         }

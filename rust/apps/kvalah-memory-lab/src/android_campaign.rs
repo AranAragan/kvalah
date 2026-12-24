@@ -177,20 +177,50 @@ pub(super) fn ready(purpose: Purpose) -> io::Result<()> {
     output.write_all(b"\n")
 }
 
-fn authorized(purpose: Purpose, msi_pin: &str, reservation: u64) -> io::Result<(Pending, Instant)> {
+pub(super) struct StartTimes {
+    pub(super) execution_until: Instant,
+    fresh_until: Instant,
+    issued_ms: u64,
+    fresh_until_ms: u64,
+}
+
+impl StartTimes {
+    pub(super) fn check_before_listen(&self) -> io::Result<()> {
+        let now = now_ms()?;
+        if (self.issued_ms..=self.fresh_until_ms).contains(&now)
+            && Instant::now() <= self.fresh_until
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Android readiness expired before listen",
+            ))
+        }
+    }
+}
+
+fn authorized(
+    purpose: Purpose,
+    msi_pin: &str,
+    reservation: u64,
+) -> io::Result<(Pending, StartTimes)> {
     let (doc, limit) = pending(purpose)?;
     check(reservation == limit)?;
     let grant = doc.grant.subject()?;
     let bytes = read_limited(Path::new(purpose.token()), 8192)?;
+    let checked_at = Instant::now();
     let now = now_ms()?;
-    let (scope, generation, subject, expires_ms) = match purpose {
+    let (scope, generation, subject, expires_ms, issued_ms, fresh_until_ms) = match purpose {
         Purpose::Campaign => {
-            let start = campaign_readiness::mobile_start(&bytes, msi_pin)?;
+            let start = campaign_readiness::mobile_start(&bytes, msi_pin, now)?;
             (
                 start.scope,
                 start.generation,
                 start.read_grant,
                 start.expires_ms,
+                start.issued_ms,
+                start.fresh_until_ms,
             )
         }
         Purpose::UiQualification => {
@@ -200,6 +230,8 @@ fn authorized(purpose: Purpose, msi_pin: &str, reservation: u64) -> io::Result<(
                 start.generation,
                 start.read_grant,
                 start.expires_ms,
+                start.issued_ms,
+                start.fresh_until_ms,
             )
         }
     };
@@ -212,7 +244,12 @@ fn authorized(purpose: Purpose, msi_pin: &str, reservation: u64) -> io::Result<(
     )?;
     Ok((
         doc,
-        Instant::now() + Duration::from_millis(expires_ms - now),
+        StartTimes {
+            execution_until: checked_at + Duration::from_millis(expires_ms - now),
+            fresh_until: checked_at + Duration::from_millis(fresh_until_ms - now),
+            issued_ms,
+            fresh_until_ms,
+        },
     ))
 }
 
@@ -225,13 +262,13 @@ pub(super) fn consume(
     purpose: Purpose,
     msi_pin: &str,
     reservation: u64,
-) -> io::Result<(ReadGrant, Instant)> {
-    let (doc, expiry) = authorized(purpose, msi_pin, reservation)?;
+) -> io::Result<(ReadGrant, StartTimes)> {
+    let (doc, times) = authorized(purpose, msi_pin, reservation)?;
     let mut marker = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(purpose.consumption(&doc.generation))?;
     marker.write_all(doc.scope.as_bytes())?;
     marker.sync_all()?;
-    Ok((doc.grant, expiry))
+    Ok((doc.grant, times))
 }

@@ -500,6 +500,15 @@ kvalah-desktop <profile> --memory-stop <generation>
 Stop intake reads the original `mt01-stop-ack-<generation>.json` for each
 registered phase from `stop-acks`. The build and independently supplied
 anchors bind the file digests to the generation, configuration and consent.
+The MSI campaign phone token uses signature domain
+`KVALAH/MT013/mobile-start/2` and carries the remaining freshness of all
+four observations. The earliest five-second freshness bound or earlier
+participant expiry controls when Android can open the listener. Android
+checks the bound after consuming the one-shot marker and immediately before
+bind. The ongoing listener and transfer retain their separate consent deadline.
+The old token can appear in historical records while the live Android path
+requires the current domain.
+
 The first persisted ingress and acknowledgement times must match the Stop
 row. Trigger, terminal state, settlement and release require their own
 observations.

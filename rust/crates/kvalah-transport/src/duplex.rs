@@ -525,6 +525,7 @@ impl Pair {
             let mut sock = if rendezvous {
                 meter(TcpStream::connect_timeout(&endpoint.into(), io_wait)?)?
             } else {
+                check()?;
                 observe("bind");
                 let listener = TcpListener::bind(endpoint)?;
                 listener.set_nonblocking(true)?;

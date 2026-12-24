@@ -942,39 +942,50 @@ pub fn cli() -> io::Result<()> {
         check(maximum <= STORAGE_WIRE_WINDOW)?;
         let quota = WireQuota::new(maximum)?;
         #[cfg(target_os = "android")]
-        let prepared = if mode == "serve-campaign" {
-            Some(android_campaign::consume(
-                android_campaign::Purpose::Campaign,
-                pin,
-                maximum,
-            )?)
-        } else if mode == "serve-short-read" {
-            let raw = read_limited(Path::new("mt013-short-reads.json"), 2048)?;
-            let grant = fragment::phone_short_grant(&raw, maximum)?;
-            Some((grant, Instant::now() + Duration::from_secs(900)))
-        } else if mode == "serve-cache-qualification" {
-            let raw = read_limited(Path::new("mt013-cache-qualification.json"), 2048)?;
-            let grant = fragment::phone_cache_qualification(&raw, maximum)?;
-            let mut used = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(format!("mt013-cache-qualification-used-{}", grant.run()))?;
-            used.write_all(grant.subject()?.as_bytes())?;
-            used.sync_all()?;
-            Some((grant, Instant::now() + Duration::from_secs(900)))
-        } else if mode == "serve-ui-qualification" {
-            Some(android_campaign::consume(
-                android_campaign::Purpose::UiQualification,
-                pin,
-                maximum,
-            )?)
-        } else {
-            None
-        };
+        let (prepared, fresh_start) =
+            if matches!(mode.as_str(), "serve-campaign" | "serve-ui-qualification") {
+                let purpose = if mode == "serve-campaign" {
+                    android_campaign::Purpose::Campaign
+                } else {
+                    android_campaign::Purpose::UiQualification
+                };
+                let (grant, times) = android_campaign::consume(purpose, pin, maximum)?;
+                (Some((grant, times.execution_until)), Some(times))
+            } else if mode == "serve-short-read" {
+                let raw = read_limited(Path::new("mt013-short-reads.json"), 2048)?;
+                let grant = fragment::phone_short_grant(&raw, maximum)?;
+                (
+                    Some((grant, Instant::now() + Duration::from_secs(900))),
+                    None,
+                )
+            } else if mode == "serve-cache-qualification" {
+                let raw = read_limited(Path::new("mt013-cache-qualification.json"), 2048)?;
+                let grant = fragment::phone_cache_qualification(&raw, maximum)?;
+                let mut used = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(format!("mt013-cache-qualification-used-{}", grant.run()))?;
+                used.write_all(grant.subject()?.as_bytes())?;
+                used.sync_all()?;
+                (
+                    Some((grant, Instant::now() + Duration::from_secs(900))),
+                    None,
+                )
+            } else {
+                (None, None)
+            };
         #[cfg(not(target_os = "android"))]
         let prepared: Option<(ReadGrant, Instant)> = None;
+        #[cfg(target_os = "android")]
+        let listening = std::cell::Cell::new(false);
         let result = (|| {
             let mut ready = || {
+                #[cfg(target_os = "android")]
+                if let Some(times) = &fresh_start
+                    && !listening.get()
+                {
+                    times.check_before_listen()?;
+                }
                 if prepared
                     .as_ref()
                     .is_some_and(|(_, expiry)| Instant::now() >= *expiry)
@@ -995,7 +1006,15 @@ pub fn cli() -> io::Result<()> {
                 me.key.to_vec(),
                 pin,
                 (&mut ready, Arc::clone(&quota)),
-                &|event| trace.observe(event),
+                &|event| {
+                    if matches!(
+                        event,
+                        kvalah_transport::duplex::DeliveryEvent::Stage("listening")
+                    ) {
+                        listening.set(true);
+                    }
+                    trace.observe(event);
+                },
             )?;
             #[cfg(not(target_os = "android"))]
             let pair = Pair::open_bounded(
