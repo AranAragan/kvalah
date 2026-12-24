@@ -52,7 +52,7 @@ verify_bundle() {
   test "$executable" = kvalah
   test -x "$app/Contents/MacOS/$executable"
   test "$(/usr/bin/lipo -archs "$app/Contents/MacOS/$executable")" = "$native_arch"
-  node "$scripts_dir/verify-package-licenses.mjs" "$app/Contents/Resources/app"
+  "$checker" --check-licenses "$scripts_dir/.." "$app/Contents/Resources/app"
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 }
 
@@ -76,31 +76,6 @@ verify_entitlements() {
       return 1
     fi
   done
-}
-
-check_smoke() {
-  local app=$1
-  local profile="$scratch/profile"
-  mkdir "$profile"
-  # Launch the renamed bundle through LaunchServices, as Finder does.
-  node --input-type=module - "$app" "$profile" <<'JS'
-import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-const [bundle,profile]=process.argv.slice(2);
-const open=spawnSync('/usr/bin/open',['-n','-g','-W','--env',`KVALAH_TEST_ROOT=${profile}`,
-  '--env','KVALAH_SMOKE_TEST=1','--stderr',path.join(profile,'native-stderr.log'),bundle],{encoding:'utf8',timeout:90000});
-for(const name of ['native-stderr.log','smoke-error.txt']){
-  const file=path.join(profile,name);
-  if(fs.existsSync(file))process.stderr.write(fs.readFileSync(file,'utf8').slice(-5000));
-}
-if(open.error)throw open.error;
-assert.equal(open.status,0,open.stderr);
-const result=JSON.parse(fs.readFileSync(path.join(profile,'smoke-result.json'),'utf8'));
-assert.ok(result.composer&&result.review,'The shipped Desktop UI did not initialize');
-console.log('LaunchServices and Desktop smoke passed from the extracted ZIP');
-JS
 }
 
 if [[ ${KVALAH_CI_MAC_ZIP_RUST_BIN+x} == x ]]; then
@@ -144,7 +119,13 @@ fi
 detach_image
 if [[ "$launch" == --launch ]]; then
   mv "$zip_app" "$scratch/zip/kvalah 4.app"
-  check_smoke "$scratch/zip/kvalah 4.app"
+  if ! "$checker" --launch-smoke "$scratch/zip/kvalah 4.app" "$scratch/profile"; then
+    # LaunchServices may still own the application after an unconfirmed exit.
+    # Retain the disposable profile and its diagnostics for recovery.
+    trap - EXIT
+    printf 'LaunchServices evidence retained at %s\n' "$scratch" >&2
+    exit 1
+  fi
 fi
 
 # Evidence belongs to the exact packaged bytes. Check it again in the publish job.

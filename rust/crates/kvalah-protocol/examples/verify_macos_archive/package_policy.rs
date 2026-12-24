@@ -1,4 +1,5 @@
-use super::{invalid, require};
+use super::{invalid, package_smoke, require};
+use kvalah_protocol::hash::sha256;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -7,7 +8,7 @@ use std::{
     path::Path,
 };
 
-fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     require(
         fs::symlink_metadata(path)?.is_file(),
         "macOS evidence must be a regular file",
@@ -25,6 +26,33 @@ fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 fn report(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_slice(&read(path, 8 << 20)?)?)
+}
+
+const LICENSE: &str = "5e9bee8818854ca7a106d70436ba8db6c11a7b041966b27d911ac9f3d11d4550";
+const LICENSE_MIT: &str = "acf95db5a5498a0f9646df1708d1b79f6b696a6b25656aee36f304b302f1380a";
+const LICENSES: [(&str, &str); 4] = [
+    ("LICENSE", LICENSE),
+    ("offload/LICENSE", LICENSE),
+    ("LICENSE-MIT", LICENSE_MIT),
+    ("offload/LICENSE-MIT", LICENSE_MIT),
+];
+
+fn licenses(source: &Path, packaged: &Path) -> io::Result<Value> {
+    for (root, label) in [(source, "source"), (packaged, "packaged")] {
+        for (name, expected) in LICENSES {
+            let bytes = read(&root.join(name), 1 << 20)
+                .map_err(|error| invalid(format!("invalid {label} license {name}: {error}")))?;
+            require(
+                sha256(&bytes).to_string() == expected,
+                format!("unexpected {label} license {name}"),
+            )?;
+        }
+    }
+    let digests: serde_json::Map<_, _> = LICENSES
+        .into_iter()
+        .map(|(name, digest)| (name.to_owned(), json!(digest)))
+        .collect();
+    Ok(json!({"licenses": digests, "status": "PASS"}))
 }
 
 fn distribution(report: &Value) -> io::Result<()> {
@@ -115,6 +143,14 @@ fn finalize(mut archive: Value, mode: &OsString, launch: &OsString) -> io::Resul
 
 pub(super) fn handle(args: &[OsString]) -> io::Result<bool> {
     match args {
+        [command, source, packaged] if command == "--check-licenses" => {
+            let report = licenses(Path::new(source), Path::new(packaged))?;
+            serde_json::to_writer(io::stdout().lock(), &report)?;
+            println!();
+        }
+        [command, bundle, profile] if command == "--launch-smoke" => {
+            package_smoke::launch(Path::new(bundle), Path::new(profile))?
+        }
         [command, path] if command == "--check-distribution" => {
             distribution(&report(Path::new(path))?)?
         }
@@ -134,6 +170,26 @@ pub(super) fn handle(args: &[OsString]) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn licenses_require_both_bundled_and_source_bytes() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let packaged = tempfile::tempdir().unwrap();
+        fs::create_dir(packaged.path().join("offload")).unwrap();
+        for (name, _) in LICENSES {
+            fs::copy(source.join(name), packaged.path().join(name)).unwrap();
+        }
+        assert_eq!(
+            licenses(&source, packaged.path()).unwrap()["status"],
+            "PASS"
+        );
+        let modified = packaged.path().join("offload/LICENSE-MIT");
+        fs::write(&modified, b"modified").unwrap();
+        assert!(licenses(&source, packaged.path()).is_err());
+        assert!(licenses(packaged.path(), &source).is_err());
+        fs::remove_file(modified).unwrap();
+        assert!(licenses(&source, packaged.path()).is_err());
+    }
 
     #[test]
     fn distribution_requires_the_same_team_and_hardened_executables() {

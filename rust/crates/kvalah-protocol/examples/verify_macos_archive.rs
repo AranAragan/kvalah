@@ -15,6 +15,8 @@ use zip::ZipArchive;
 mod macho;
 #[path = "verify_macos_archive/package_policy.rs"]
 mod package_policy;
+#[path = "verify_macos_archive/package_smoke.rs"]
+mod package_smoke;
 #[cfg(test)]
 #[path = "verify_macos_archive/tests.rs"]
 mod tests;
