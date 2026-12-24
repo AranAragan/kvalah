@@ -2161,11 +2161,8 @@ pub(crate) fn replay_cli(mut args: impl Iterator<Item = OsString>) -> io::Result
 mod tests {
     use super::*;
 
-    #[test]
-    fn incomplete_intake_cannot_create_or_replace_an_index() -> io::Result<()> {
-        let home = tempfile::tempdir()?;
-        let evidence = Directory::open(home.path()).map_err(io::Error::other)?;
-        let anchors = Anchors {
+    fn intake_anchors() -> Anchors {
+        Anchors {
             scope: Scope {
                 commit: "1".repeat(40),
                 tree: "2".repeat(40),
@@ -2191,7 +2188,56 @@ mod tests {
             stop_acknowledgements: None,
             quality_probe: None,
             compatibility_fragment_sha256: None,
-        };
+        }
+    }
+
+    #[test]
+    fn campaign_index_bindings_cover_every_document_and_provider() -> io::Result<()> {
+        let anchors = intake_anchors();
+        let files: BTreeMap<_, _> = SOURCES
+            .into_iter()
+            .chain(PEERS)
+            .map(|name| (name.to_owned(), sha256(name.as_bytes()).to_string()))
+            .collect();
+        let index = serde_json::to_vec(&draft_index(&anchors, files.clone()))?;
+        assert!(qualified_index(&index, &anchors, &files));
+
+        for name in files.keys() {
+            let mut missing = files.clone();
+            missing.remove(name);
+            let incomplete = serde_json::to_vec(&draft_index(&anchors, missing.clone()))?;
+            assert!(!qualified_index(&incomplete, &anchors, &files), "{name}");
+            assert!(!qualified_index(&index, &anchors, &missing), "{name}");
+            assert!(!qualified_index(&incomplete, &anchors, &missing), "{name}");
+
+            let mut replaced = files.clone();
+            replaced.insert(name.clone(), sha256(b"replacement member").to_string());
+            assert!(!qualified_index(&index, &anchors, &replaced), "{name}");
+        }
+        let indexed: serde_json::Value = serde_json::from_slice(&index)?;
+        for (field, value) in [
+            ("schema", serde_json::json!(1)),
+            ("commit", serde_json::json!("b".repeat(40))),
+            ("tree", serde_json::json!("c".repeat(40))),
+            ("desktop", serde_json::json!("d".repeat(64))),
+            ("helper", serde_json::json!("e".repeat(64))),
+        ] {
+            let mut foreign = indexed.clone();
+            foreign[field] = value;
+            assert!(
+                !qualified_index(&serde_json::to_vec(&foreign)?, &anchors, &files),
+                "{field}"
+            );
+        }
+        assert!(!qualified_index(b"{", &anchors, &files));
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_intake_cannot_create_or_replace_an_index() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let evidence = Directory::open(home.path()).map_err(io::Error::other)?;
+        let anchors = intake_anchors();
         let first = inspect(&evidence, &evidence, &anchors, None);
         let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
         assert_eq!(blocked.documents.verified_summaries, 0);
