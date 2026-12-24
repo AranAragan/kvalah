@@ -542,6 +542,23 @@ opening a provider connection or scoring a page.
 through the enrolled ADB server and checks the installed image and screen.
 An armed consent and a listener for the selected run are separate states.
 
+The UI route can bind readiness to its enrolled source and images by including
+`ui_readiness` with `candidate` (`commit`, `tree`, `helper`, `observer`),
+the three `providers` image digests and the `android_apk` digest. Use
+`--memory-ui-qualification-observation-request` to verify the installed
+phone build and obtain the scope before collecting short-lived readings.
+The scope commits to the addendum, subset, catalog, route and local consent.
+The MSI signs its observation with `--memory-ui-qualification-observe`.
+Windows and ARM64 macOS providers support
+`--cache-ui-qualification-readiness <scope> <expires-unix-ms>` with their
+own host-anchored UI read grants.
+
+`--memory-ui-qualification-review-readiness` checks four signed
+`ui-readiness-<role>.json` envelopes against the route, exact wire
+reservations and the five-second freshness window. It produces a read-only
+review. A signed readiness producer in the handset UI service and the
+protected one-attempt launch path are still required.
+
 The protected Desktop starts the page broker in its pre-provisioned
 AppContainer. It checks the pinned image and token, supplies zero inherited
 handles, and waits for the one-process Job to drain. The broker publishes

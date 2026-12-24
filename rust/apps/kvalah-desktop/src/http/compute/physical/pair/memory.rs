@@ -350,12 +350,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             "--memory-ui-qualification-consent"
                 | "--memory-ui-qualification-preflight"
                 | "--memory-ui-qualification-phone-status"
+                | "--memory-ui-qualification-observation-request"
+                | "--memory-ui-qualification-observe"
+                | "--memory-ui-qualification-review-readiness"
         )
     );
     if ui_command != ui_mode {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "UI qualification requires its dedicated consent or preflight command",
+            "UI qualification requires its dedicated protected commands",
         ));
     }
     let campaign_mode = plan.packet.mode == "score-four" && plan.short_source.is_some();
@@ -714,6 +717,29 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         println!();
         return Ok(());
     }
+    let ui_observation = mode == "--memory-ui-qualification-observe";
+    if matches!(
+        mode.to_str(),
+        Some(
+            "--memory-ui-qualification-observation-request"
+                | "--memory-ui-qualification-review-readiness"
+        )
+    ) {
+        let _transition = transition_lock(&d)?;
+        let current = lab::check(path, &pinning, &scope, false)?;
+        check(
+            current.generation == session.generation
+                && current.receipt == session.receipt
+                && !path.join("short-network-consumed").try_exists()?
+                && !path.join("consumed").try_exists()?,
+        )?;
+        let admission = short::prepare(path, &d, &plan)?;
+        return if mode == "--memory-ui-qualification-observation-request" {
+            short::ui_gate::request(&admission, &root, &plan, &pinning, &current)
+        } else {
+            short::ui_gate::review(&admission, &d, &root, &plan, &pinning, &current)
+        };
+    }
     if mode == "--memory-campaign-observation-request"
         || mode == "--memory-campaign-assemble-readiness"
     {
@@ -857,8 +883,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )
     );
     let campaign_readiness = mode == "--memory-campaign-readiness";
-    let transfer_only =
-        short_probe || short_preflight || campaign_readiness || mode == "--memory-short-deliver";
+    let transfer_only = short_probe
+        || short_preflight
+        || campaign_readiness
+        || ui_observation
+        || mode == "--memory-short-deliver";
     if mode == "--memory-short-owned" || mode == "--memory-campaign-owned" {
         windows::require_verified_parent()?;
     } else {
@@ -952,13 +981,24 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let admission = short::prepare(path, &d, &plan)?;
         let generation = session.generation.to_string();
         monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
-        if campaign_readiness {
+        if campaign_readiness || ui_observation {
             monitor.cache_gate(lab::LabRole::Read)?;
             let traffic = monitor
                 .governor
                 .traffic_remaining(Some(kvalah_governor::Network::Lan));
             check(std::env::current_dir()?.canonicalize()? == path.canonicalize()?)?;
             monitor.finish_memory_gpu()?;
+            if ui_observation {
+                let _transition = transition_lock(&d)?;
+                monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+                check(
+                    !path.join("short-network-consumed").try_exists()?
+                        && !path.join("consumed").try_exists()?,
+                )?;
+                return short::ui_gate::observe(
+                    &admission, &root, &plan, &pinning, &session, traffic,
+                );
+            }
             return short::full_gate::observe_local(
                 &admission, &d, &root, &plan, &pinning, &session, traffic,
             );

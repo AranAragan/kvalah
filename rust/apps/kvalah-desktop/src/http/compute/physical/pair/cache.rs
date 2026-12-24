@@ -127,9 +127,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return lab::enroll(path, &digest, scope, args, host::platform_default_policy());
     }
     let check_only = mode == "--cache-fragment-check" && req.fragment.is_some();
-    let readiness = if mode == "--cache-campaign-readiness" {
-        let Some(ReadGrant::Campaign(grant)) = req.fragment.as_ref() else {
-            return Err(invalid());
+    let readiness = if mode == "--cache-campaign-readiness"
+        || mode == "--cache-ui-qualification-readiness"
+    {
+        let source = match (mode.to_str(), req.fragment.as_ref()) {
+            (Some("--cache-campaign-readiness"), Some(ReadGrant::Campaign(grant))) => grant.role,
+            (
+                Some("--cache-ui-qualification-readiness"),
+                Some(ReadGrant::UiQualification(grant)),
+            ) => grant.role,
+            _ => return Err(invalid()),
         };
         let [scope, expires] = args else {
             return Err(invalid());
@@ -140,7 +147,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .to_str()
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(invalid)?;
-        Some((grant.role, scope, expires))
+        Some((source, scope, expires))
     } else {
         None
     };
@@ -148,6 +155,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Err(invalid());
     }
     let session = lab::check(path, &digest, scope, false)?;
+    if mode == "--cache-ui-qualification-readiness" && !session.anchored {
+        return Err(invalid());
+    }
     let mut monitor = Monitor::new(path, &req.uuid, true)?;
     monitor.coexist = crate::http::compute::physical::coexist::Runtime::new(&session, &digest)?;
     let policy = monitor.governor.policy();

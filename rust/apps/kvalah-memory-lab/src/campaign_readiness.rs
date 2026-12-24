@@ -1,5 +1,5 @@
 //! Verification of an independent evidence approval and current device observations.
-use crate::{bad, check, hash, hex, parse_id, short_pages::Role};
+use crate::{bad, check, hash, hex, parse_id, short_pages::Role, ui_qualification};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{
     rand::SystemRandom,
@@ -172,7 +172,7 @@ pub struct Grant<'a> {
     pub limits: &'a str,
 }
 
-pub fn session_scope(grant: &Grant<'_>, build: &EvidenceApproval) -> io::Result<String> {
+fn validate_grant(grant: &Grant<'_>) -> io::Result<()> {
     check(valid_generation(grant.generation))?;
     for value in [
         grant.profile,
@@ -186,6 +186,11 @@ pub fn session_scope(grant: &Grant<'_>, build: &EvidenceApproval) -> io::Result<
     ] {
         check(hex(&parse_id(value)?) == value)?;
     }
+    Ok(())
+}
+
+pub fn session_scope(grant: &Grant<'_>, build: &EvidenceApproval) -> io::Result<String> {
+    validate_grant(grant)?;
     check(grant.input == crate::short_pages::FROZEN_ROWS && grant.desktop == build.desktop)?;
     let fields = serde_json::to_vec(&(
         grant.generation,
@@ -204,6 +209,51 @@ pub fn session_scope(grant: &Grant<'_>, build: &EvidenceApproval) -> io::Result<
         &build.commit,
         &build.tree,
         &build.helper,
+    ))?;
+    Ok(hex(&hash(&fields)))
+}
+
+/// Source and instrument bindings from the hash-pinned qualification route.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiCandidate {
+    pub commit: String,
+    pub tree: String,
+    pub helper: String,
+    pub observer: String,
+}
+
+pub fn ui_session_scope(grant: &Grant<'_>, candidate: &UiCandidate) -> io::Result<String> {
+    validate_grant(grant)?;
+    check(grant.input == ui_qualification::SUBSET)?;
+    for value in [&candidate.commit, &candidate.tree] {
+        check(
+            value.len() == 40
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        )?;
+    }
+    for value in [&candidate.helper, &candidate.observer] {
+        check(hex(&parse_id(value)?) == *value)?;
+    }
+    let fields = serde_json::to_vec(&(
+        ui_qualification::EXECUTOR_SCOPE,
+        PROTOCOL_DOCUMENT,
+        ui_qualification::REGISTERED_ADDENDUM,
+        ui_qualification::SCOPED_CATALOG,
+        grant.generation,
+        grant.profile,
+        grant.identity,
+        grant.consent,
+        grant.config,
+        grant.route,
+        grant.issued,
+        grant.expires,
+        grant.input,
+        grant.desktop,
+        grant.limits,
+        candidate,
     ))?;
     Ok(hex(&hash(&fields)))
 }
@@ -313,14 +363,53 @@ pub fn verify_readiness(
     raw: &[u8],
     grant: &Grant<'_>,
     build: &EvidenceApproval,
-    mut devices: BTreeMap<Role, Device<'_>>,
+    devices: BTreeMap<Role, Device<'_>>,
     now_ms: u64,
 ) -> io::Result<MobileStart> {
     let scope = session_scope(grant, build)?;
+    let (issued_ms, expires_ms) = observation_window(grant, now_ms)?;
+    check(build.issued_ms <= issued_ms && expires_ms <= build.expires_ms)?;
+    verify_observations(raw, grant, devices, now_ms, scope, (issued_ms, expires_ms))
+}
+
+/// Verify the same four signed observations for the registered qualification.
+/// No campaign start proof can be produced by this entry point.
+pub fn verify_ui_readiness(
+    raw: &[u8],
+    grant: &Grant<'_>,
+    candidate: &UiCandidate,
+    devices: BTreeMap<Role, Device<'_>>,
+    now_ms: u64,
+) -> io::Result<()> {
+    let scope = ui_session_scope(grant, candidate)?;
+    let window = observation_window(grant, now_ms)?;
+    let mut total = 0_u64;
+    for role in [Role::Rog, Role::Mac, Role::S21] {
+        let peer = devices.get(&role).ok_or_else(bad)?;
+        let planned = ui_qualification::provider_wire_bound(role)?;
+        check(peer.planned_bytes == planned && peer.read_grant.is_some())?;
+        total = total.checked_add(planned).ok_or_else(bad)?;
+    }
+    let local = devices.get(&Role::Msi).ok_or_else(bad)?;
+    check(local.planned_bytes == total && local.read_grant.is_none())?;
+    verify_observations(raw, grant, devices, now_ms, scope, window).map(|_| ())
+}
+
+fn observation_window(grant: &Grant<'_>, now_ms: u64) -> io::Result<(u64, u64)> {
     let issued_ms = grant.issued.checked_mul(1000).ok_or_else(bad)?;
     let expires_ms = grant.expires.checked_mul(1000).ok_or_else(bad)?;
     check(issued_ms <= now_ms && now_ms < expires_ms && expires_ms - issued_ms <= 1_500_000)?;
-    check(build.issued_ms <= issued_ms && expires_ms <= build.expires_ms)?;
+    Ok((issued_ms, expires_ms))
+}
+
+fn verify_observations(
+    raw: &[u8],
+    grant: &Grant<'_>,
+    mut devices: BTreeMap<Role, Device<'_>>,
+    now_ms: u64,
+    scope: String,
+    (issued_ms, expires_ms): (u64, u64),
+) -> io::Result<MobileStart> {
     check(devices.keys().copied().eq(Role::ALL))?;
     let msi = devices.get(&Role::Msi).ok_or_else(bad)?;
     check(msi.pin == grant.identity && msi.binary == grant.desktop && msi.planned_bytes > 0)?;
@@ -543,6 +632,135 @@ mod tests {
         ];
         for change in changes {
             assert!(perform(change, None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ui_observations_require_the_registered_route_budgets_and_five_second_window()
+    -> io::Result<()> {
+        let keys = Role::ALL
+            .into_iter()
+            .map(|role| Ok((role, signing_key()?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let pins = keys
+            .iter()
+            .map(|(&role, (der, _))| (role, hex(&hash(der))))
+            .collect::<BTreeMap<_, _>>();
+        let pin = "6".repeat(64);
+        let candidate = UiCandidate {
+            commit: "1".repeat(40),
+            tree: "2".repeat(40),
+            helper: "3".repeat(64),
+            observer: "4".repeat(64),
+        };
+        let grant = Grant {
+            generation: "18446744073709551615",
+            profile: &pin,
+            identity: &pins[&Role::Msi],
+            consent: &pin,
+            config: &pin,
+            route: &pin,
+            issued: 10,
+            expires: 100,
+            input: ui_qualification::SUBSET,
+            desktop: &pin,
+            limits: &pin,
+        };
+        let budgets: BTreeMap<_, _> = [Role::Rog, Role::Mac, Role::S21]
+            .into_iter()
+            .map(|role| Ok((role, ui_qualification::provider_wire_bound(role)?)))
+            .collect::<io::Result<_>>()?;
+        let local = budgets.values().sum();
+        let planned = |role| {
+            if role == Role::Msi {
+                local
+            } else {
+                budgets[&role]
+            }
+        };
+        let scope = ui_session_scope(&grant, &candidate)?;
+        let observations = |alter: &dyn Fn(&mut Observation), missed: Option<Role>| {
+            let mut proofs = Vec::new();
+            for role in Role::ALL {
+                if missed == Some(role) {
+                    continue;
+                }
+                let mut row = Observation {
+                    role,
+                    scope: scope.clone(),
+                    binary: pin.clone(),
+                    observed_ms: 13_000,
+                    expires_ms: 90_000,
+                    resource_holder: None,
+                    remaining_bytes: planned(role),
+                    generation: if role == Role::Msi {
+                        grant.generation.into()
+                    } else {
+                        "21".into()
+                    },
+                    planned_bytes: Some(planned(role)),
+                    debt_percent_ms: (role == Role::Msi).then_some(0),
+                    read_grant: (role != Role::Msi).then(|| pin.clone()),
+                };
+                alter(&mut row);
+                let (der, key) = &keys[&role];
+                proofs.push(signed(OBSERVATION, &row, der, key)?);
+            }
+            serde_json::to_vec(&Readiness {
+                schema: 1,
+                observations: proofs,
+            })
+            .map_err(io::Error::from)
+        };
+        let expected = || {
+            Role::ALL
+                .into_iter()
+                .map(|role| {
+                    (
+                        role,
+                        Device {
+                            pin: &pins[&role],
+                            binary: &pin,
+                            planned_bytes: planned(role),
+                            read_grant: (role != Role::Msi).then_some(pin.as_str()),
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let good = observations(&|_| {}, None)?;
+        verify_ui_readiness(&good, &grant, &candidate, expected(), 18_000)?;
+        assert!(verify_ui_readiness(&good, &grant, &candidate, expected(), 18_001).is_err());
+        assert!(verify_ui_readiness(&good, &grant, &candidate, expected(), 12_999).is_err());
+
+        let changed_observer = UiCandidate {
+            observer: "8".repeat(64),
+            commit: candidate.commit.clone(),
+            tree: candidate.tree.clone(),
+            helper: candidate.helper.clone(),
+        };
+        assert!(verify_ui_readiness(&good, &grant, &changed_observer, expected(), 18_000).is_err());
+        let mut wrong_plan = expected();
+        wrong_plan
+            .get_mut(&Role::S21)
+            .ok_or_else(bad)?
+            .planned_bytes -= 1;
+        assert!(verify_ui_readiness(&good, &grant, &candidate, wrong_plan, 18_000).is_err());
+        let missing = observations(&|_| {}, Some(Role::Mac))?;
+        assert!(verify_ui_readiness(&missing, &grant, &candidate, expected(), 18_000).is_err());
+        let changes: &[fn(&mut Observation)] = &[
+            |row| row.scope = "9".repeat(64),
+            |row| row.binary = "9".repeat(64),
+            |row| row.resource_holder = Some("previous generation".into()),
+            |row| row.remaining_bytes -= 1,
+            |row| row.expires_ms = 18_000,
+            |row| row.read_grant = Some("9".repeat(64)),
+            |row| row.generation = "0".into(),
+        ];
+        for change in changes {
+            let wrong = observations(change, None)?;
+            assert!(verify_ui_readiness(&wrong, &grant, &candidate, expected(), 18_000).is_err());
         }
         Ok(())
     }

@@ -29,7 +29,7 @@ struct Approved {
     build: BuildEvidence,
 }
 
-struct BoundGrant<'a> {
+pub(super) struct BoundGrant<'a> {
     admission: &'a Admission,
     recipe: &'a Spec,
     config: &'a str,
@@ -39,7 +39,7 @@ struct BoundGrant<'a> {
 }
 
 impl BoundGrant<'_> {
-    fn grant(&self) -> Grant<'_> {
+    pub(super) fn grant(&self) -> Grant<'_> {
         Grant {
             generation: &self.generation,
             profile: &self.session.binding,
@@ -56,7 +56,7 @@ impl BoundGrant<'_> {
     }
 }
 
-fn bind<'a>(
+pub(super) fn bind<'a>(
     admission: &'a Admission,
     recipe: &'a Spec,
     config: &'a str,
@@ -65,7 +65,7 @@ fn bind<'a>(
 ) -> io::Result<BoundGrant<'a>> {
     ensure(
         session.anchored,
-        "campaign needs a host-anchored local consent",
+        "protected readiness needs a host-anchored local consent",
     )?;
     Ok(BoundGrant {
         admission,
@@ -115,7 +115,7 @@ fn validate_sources(files: &BTreeMap<String, String>) -> io::Result<()> {
     )
 }
 
-fn now_ms() -> io::Result<u64> {
+pub(super) fn now_ms() -> io::Result<u64> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
@@ -486,10 +486,20 @@ pub(in super::super) fn observe_local(
     policy_bytes: u64,
 ) -> io::Result<()> {
     let bound = bind(admission, recipe, config, session, authority)?;
-    let grant = bound.grant();
     let approval = approved(admission, profile, authority, false)?.approval;
-    let scope = campaign_readiness::session_scope(&grant, &approval)?;
-    let bytes = admission
+    let scope = campaign_readiness::session_scope(&bound.grant(), &approval)?;
+    sign_msi(&bound, authority, &scope, policy_bytes)
+}
+
+pub(super) fn sign_msi(
+    bound: &BoundGrant<'_>,
+    authority: &Directory,
+    scope: &str,
+    policy_bytes: u64,
+) -> io::Result<()> {
+    let grant = bound.grant();
+    let bytes = bound
+        .admission
         .peer_reservations()?
         .into_values()
         .try_fold(0_u64, |sum, amount| {
@@ -498,12 +508,12 @@ pub(in super::super) fn observe_local(
     let proof = crate::ownership::memory_idle_observation(authority, |fence| {
         ensure(
             duty::clear_under_resource(authority, fence)?,
-            "campaign requires fully observed duty credit",
+            "protected readiness requires fully observed duty credit",
         )?;
         let remaining = lab_traffic::remaining(authority, policy_bytes)?;
         campaign_readiness::sign_local_observation(LocalObservation {
             role: Role::Msi,
-            scope: &scope,
+            scope,
             generation: grant.generation,
             device: Device {
                 pin: grant.identity,

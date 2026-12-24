@@ -129,6 +129,12 @@ pub(crate) fn verify_read_order(role: Role, reads: &[String]) -> io::Result<()> 
     check(reads.len() == count && hash(&serde_json::to_vec(reads)?) == parse_id(expected)?)
 }
 
+pub(crate) fn provider_wire_bound(role: Role) -> io::Result<u64> {
+    check(role != Role::Msi)?;
+    let (reads, _) = pinned_reads(role);
+    planned_wire_window(u32::try_from(reads + 1).map_err(io::Error::other)?)
+}
+
 pub fn prepare(
     addendum: &[u8],
     expected_addendum: &str,
@@ -225,15 +231,15 @@ pub fn prepare(
     )?;
     let ordered_reads_sha256 = ordered_reads
         .iter()
-        .map(|(&role, reads)| Ok((role, hex(&hash(&serde_json::to_vec(reads)?)))))
+        .map(|(&role, reads)| {
+            verify_read_order(role, reads)?;
+            Ok((role, hex(&hash(&serde_json::to_vec(reads)?))))
+        })
         .collect::<io::Result<_>>()?;
     let reserved_wire_bounds = cold_reads
         .iter()
         .filter(|(role, _)| **role != Role::Msi)
-        .map(|(&role, &reads)| {
-            let commands = u32::try_from(reads + 1).map_err(io::Error::other)?;
-            Ok((role, planned_wire_window(commands)?))
-        })
+        .map(|(&role, _)| Ok((role, provider_wire_bound(role)?)))
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     let remote_payload_bytes: BTreeMap<_, _> = reserved_wire_bounds
         .keys()

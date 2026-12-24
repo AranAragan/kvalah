@@ -448,6 +448,7 @@ async fn main() -> io::Result<()> {
                     | "--cache-reconcile"
                     | "--cache-fragment-check"
                     | "--cache-campaign-readiness"
+                    | "--cache-ui-qualification-readiness"
             )
         ) {
             return http::pair::command(&path, &mode, args.collect());
@@ -476,6 +477,9 @@ async fn main() -> io::Result<()> {
                     | "--memory-ui-qualification-consent"
                     | "--memory-ui-qualification-preflight"
                     | "--memory-ui-qualification-phone-status"
+                    | "--memory-ui-qualification-observation-request"
+                    | "--memory-ui-qualification-observe"
+                    | "--memory-ui-qualification-review-readiness"
                     | "--memory-campaign-consent"
                     | "--memory-campaign-run"
                     | "--memory-campaign-owned"

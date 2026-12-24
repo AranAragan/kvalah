@@ -5,6 +5,7 @@ pub(super) mod cuda;
 pub(super) mod full_gate;
 mod phone;
 mod receipt;
+pub(super) mod ui_gate;
 use crate::ownership::{
     Lease,
     lab::{self, LabRole},
@@ -45,6 +46,8 @@ struct Route {
     verified_cache_rows: u32,
     #[serde(default)]
     full_run_evidence_sha256: Option<String>,
+    #[serde(default)]
+    ui_readiness: Option<ui_gate::Build>,
 }
 
 #[derive(Deserialize)]
