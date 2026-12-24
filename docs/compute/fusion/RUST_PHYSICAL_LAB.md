@@ -136,6 +136,15 @@ On Unix, add `--extracted <app-directory>` to compare an already extracted
 bundle against the ZIP. The checker reads the archive and bundle without
 launching an application.
 
+Registered Storage review reconciles the Worker progress, Coordinator commit and
+exact build provenance in Rust. Supply the build provenance from the candidate
+record and the two reports as independently captured files. This review records
+runtime authentication separately from offline signature verification.
+
+~~~text
+cargo +1.89.0 run --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example review_registered_storage -- <worker.json> <coordinator.json> <build.json> <new-report.json>
+~~~
+
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON
 list of `{ "name": ..., "sha256": ... }` entries. The review checks the

@@ -18,6 +18,7 @@ pub mod native_parity;
 pub mod offload_accounting;
 pub mod pilot_inputs;
 pub mod pilot_score;
+pub mod registered_storage;
 #[cfg(windows)]
 mod short_broker;
 pub use fragment::{CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment};

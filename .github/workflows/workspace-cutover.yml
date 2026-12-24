@@ -65,7 +65,7 @@ jobs:
           bash -n scripts/package-native-workspace-mac.sh
           bash -n scripts/sign-native-workspace-mac.sh
           bash -n scripts/owner-sign-native-workspace-mac.sh
-          node --test scripts/lab/registered-storage-evidence.test.mjs
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib registered_storage::tests
       - name: QA Runner fixture and compiler checks
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
