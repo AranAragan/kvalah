@@ -2,6 +2,7 @@
 pub mod calibration;
 pub mod display;
 pub mod presentation;
+pub mod stopped;
 pub mod work;
 
 use serde::Serialize;

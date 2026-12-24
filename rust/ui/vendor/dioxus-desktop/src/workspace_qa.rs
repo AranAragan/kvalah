@@ -209,6 +209,11 @@ impl DesktopService {
         self.workspace_qa_box("#mt013-qa-marker").await
     }
 
+    /// Confirm the Stop control exists in this QA document without activating it.
+    pub async fn workspace_qa_stop_ready(&self) -> io::Result<()> {
+        self.workspace_qa_box("#mt013-qa-stop").await.map(|_| ())
+    }
+
     /// Check the actual DOM's event-specific marker attribute.
     pub async fn workspace_qa_marker_value(&self) -> io::Result<String> {
         let node = self.workspace_qa_node("#mt013-qa-marker").await?;

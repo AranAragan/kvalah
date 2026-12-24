@@ -11,14 +11,14 @@ const ROWS: u32 = 32;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Started {
-    schema: u8,
-    scope: String,
-    generation: String,
-    window_pid: u32,
-    process_birth: String,
-    observer_sha256: String,
-    cpu_cap: u8,
+pub(super) struct Started {
+    pub(super) schema: u8,
+    pub(super) scope: String,
+    pub(super) generation: String,
+    pub(super) window_pid: u32,
+    pub(super) process_birth: String,
+    pub(super) observer_sha256: String,
+    pub(super) cpu_cap: u8,
 }
 
 #[derive(Deserialize)]
@@ -36,7 +36,7 @@ struct Baseline {
     presented_events: usize,
 }
 
-fn read(dir: &Directory, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read(dir: &Directory, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     dir.read(name, limit)
         .map_err(io::Error::other)?
         .ok_or_else(|| {

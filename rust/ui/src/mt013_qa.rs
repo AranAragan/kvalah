@@ -34,6 +34,7 @@ static PROFILE: OnceLock<LaunchProfile> = OnceLock::new();
 struct LaunchProfile {
     folder: PathBuf,
     session: Option<CaptureSession>,
+    stop_probe: bool,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -49,9 +50,13 @@ fn capture_argument(value: &std::ffi::OsStr) -> io::Result<&str> {
 pub(crate) fn launch_if_requested() -> io::Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let mode = args.first().and_then(|arg| arg.to_str());
+    let stop_probe = mode == Some("--mt013-ui-stop-capture");
     let (output, session) = match (mode, args.as_slice()) {
         (Some("--mt013-ui-calibrate"), [_, output]) => (output, None),
-        (Some("--mt013-ui-capture"), [_, output, scope, generation, observer, expires]) => {
+        (
+            Some("--mt013-ui-capture" | "--mt013-ui-stop-capture"),
+            [_, output, scope, generation, observer, expires],
+        ) => {
             let session = CaptureSession::new(
                 capture_argument(scope)?,
                 capture_argument(generation)?,
@@ -60,7 +65,7 @@ pub(crate) fn launch_if_requested() -> io::Result<()> {
             )?;
             (output, Some(session))
         }
-        (Some("--mt013-ui-calibrate" | "--mt013-ui-capture"), _) => {
+        (Some("--mt013-ui-calibrate" | "--mt013-ui-capture" | "--mt013-ui-stop-capture"), _) => {
             return Err(invalid(
                 "expected a fresh QA directory and the capture scope",
             ));
@@ -78,6 +83,7 @@ pub(crate) fn launch_if_requested() -> io::Result<()> {
         .set(LaunchProfile {
             folder: profile,
             session,
+            stop_probe,
         })
         .map_err(|_| invalid("QA profile already set"))?;
     let config = Config::new().with_data_directory(webview).with_window(
@@ -95,6 +101,7 @@ enum Action {
     Edit,
     Panel,
     Scroll,
+    Stop,
 }
 
 #[derive(Default)]
@@ -102,6 +109,8 @@ struct State {
     event: RefCell<Option<Event>>,
     initial_marker_mounted: Cell<bool>,
     controls_mounted: Cell<u32>,
+    stop_session: RefCell<Option<String>>,
+    stop_error: RefCell<Option<io::Error>>,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +192,39 @@ impl State {
             event.dom_qpc = qpc().ok().map(|(tick, _)| tick);
         }
     }
+
+    fn stop(&self) -> Option<u64> {
+        let marker = self.handle(Action::Stop)?;
+        let result = (|| {
+            let profile = PROFILE
+                .get()
+                .ok_or_else(|| invalid("QA Stop profile is unavailable"))?;
+            let scope = profile
+                .session
+                .as_ref()
+                .filter(|_| profile.stop_probe)
+                .ok_or_else(|| invalid("QA Stop has no scoped capture"))?;
+            let session = self.stop_session.borrow();
+            let event = self.event.borrow();
+            let event = event
+                .as_ref()
+                .ok_or_else(|| invalid("QA Stop event was lost"))?;
+            publish(
+                &profile.folder,
+                "UI-STOP-REQUESTED.json",
+                &serde_json::json!({
+                    "schema":1,"scope":scope.scope,"generation":scope.generation,"session":session.as_deref(),
+                    "window_pid":std::process::id(),"ingress_qpc":event.ingress_qpc,
+                    "handler_qpc":event.handler_qpc,"marker":event.marker,
+                }),
+            )
+        })();
+        if let Err(error) = result {
+            self.stop_error.replace(Some(error));
+            return None;
+        }
+        Some(marker)
+    }
 }
 
 fn qa_window() -> Element {
@@ -225,6 +267,7 @@ fn qa_window() -> Element {
     let scroll_state = state.clone();
     let mount_state = state.clone();
     let control_state = state;
+    let stop_state = control_state.clone();
     let control_revision = revision();
     rsx! {
         main { style:"font: 16px system-ui; padding: 16px;",
@@ -259,6 +302,16 @@ fn qa_window() -> Element {
                 "Панель"
             }
             if panel() { div { style:"height:24px", "Панель открыта" } }
+            if PROFILE.get().is_some_and(|profile| profile.stop_probe) {
+                button { id:"mt013-qa-stop", r#type:"button",
+                    onclick: move |_| {
+                        if let Some(next) = stop_state.stop() {
+                            marker.set(next);
+                        }
+                    },
+                    "Остановить"
+                }
+            }
             div { id:"mt013-qa-scroll", key:"scroll-{control_revision}", style:"height:180px;overflow:auto;scroll-behavior:auto;",
                 onscroll: move |event| {
                     let now = event.scroll_top();
@@ -366,9 +419,15 @@ async fn observe(
             controls,
         };
         if let Some(session) = &profile.session {
-            tokio::time::timeout_at(session.deadline, capture.qualification(session))
-                .await
-                .map_err(|_| invalid("Dioxus qualification capture expired"))?
+            tokio::time::timeout_at(session.deadline, async {
+                if profile.stop_probe {
+                    capture.stop_probe(session).await
+                } else {
+                    capture.qualification(session).await
+                }
+            })
+            .await
+            .map_err(|_| invalid("Dioxus qualification capture expired"))?
         } else {
             capture.calibration().await
         }
@@ -546,6 +605,53 @@ impl Capture<'_> {
         ))
     }
 
+    async fn stop_probe(
+        &mut self,
+        session: &CaptureSession,
+    ) -> io::Result<(&'static str, serde_json::Value)> {
+        timeout(
+            Duration::from_secs(1),
+            self.desktop.workspace_qa_stop_ready(),
+        )
+        .await
+        .map_err(io::Error::other)??;
+        let (ready, frequency) = qpc()?;
+        publish(
+            self.folder,
+            "STOP-WINDOW-READY.json",
+            &serde_json::json!({
+                "schema":1,"scope":session.scope,"generation":session.generation,
+                "window_pid":std::process::id(),"qpc_frequency":frequency,"ready_qpc":ready,
+            }),
+        )?;
+        let trigger = session.stop_trigger(self.folder, frequency).await?;
+        let (ingress, _) = qpc()?;
+        if trigger.start_qpc == 0
+            || ingress < trigger.start_qpc
+            || ingress - trigger.start_qpc > frequency / 2
+        {
+            return Err(invalid("QA Stop trigger did not reach its window in time"));
+        }
+        self.state
+            .stop_session
+            .replace(Some(trigger.session.clone()));
+        let event = timeout(
+            FRAME_LIMIT,
+            self.capture_input((0, Action::Stop, WorkspaceQaInput::Stop), ingress),
+        )
+        .await
+        .map_err(|_| invalid("QA Stop had no independently presented frame"))??;
+        Ok((
+            "ui-stop-trace.json",
+            serde_json::json!({
+                "schema":1,"clock":"windows-qpc-dxgi-output","observer_sha256":session.observer,
+                "scope":session.scope,"generation":session.generation,"session":trigger.session,
+                "window_pid":std::process::id(),"qpc_frequency":frequency,
+                "trigger_qpc":trigger.start_qpc,"event":event,
+            }),
+        ))
+    }
+
     async fn reset_controls(&mut self) -> io::Result<()> {
         let next = (self.controls.revision)()
             .checked_add(1)
@@ -600,29 +706,33 @@ impl Capture<'_> {
     }
 
     async fn sample(&mut self, sequence: usize, scheduled_qpc: u64) -> io::Result<TraceEvent> {
-        let pattern = self.marker_key.hash_one(self.samples);
-        self.samples += 1;
-        let (action, input, digit, scroll_back) = match sequence % 3 {
+        let (action, input) = match sequence % 3 {
             0 => {
                 let digit = (sequence % 10) as u8;
                 self.edits += 1;
-                (
-                    Action::Edit,
-                    WorkspaceQaInput::Edit(digit),
-                    Some(digit),
-                    None,
-                )
+                (Action::Edit, WorkspaceQaInput::Edit(digit))
             }
-            1 => (Action::Panel, WorkspaceQaInput::Panel, None, None),
+            1 => (Action::Panel, WorkspaceQaInput::Panel),
             _ => {
                 let back = sequence % 6 == 5;
-                (
-                    Action::Scroll,
-                    WorkspaceQaInput::Scroll { back },
-                    None,
-                    Some(back),
-                )
+                (Action::Scroll, WorkspaceQaInput::Scroll { back })
             }
+        };
+        self.capture_input((sequence, action, input), scheduled_qpc)
+            .await
+    }
+
+    async fn capture_input(
+        &mut self,
+        (sequence, action, input): (usize, Action, WorkspaceQaInput),
+        scheduled_qpc: u64,
+    ) -> io::Result<TraceEvent> {
+        let pattern = self.marker_key.hash_one(self.samples);
+        self.samples += 1;
+        let (digit, scroll_back) = match &input {
+            WorkspaceQaInput::Edit(digit) => (Some(*digit), None),
+            WorkspaceQaInput::Scroll { back } => (None, Some(*back)),
+            _ => (None, None),
         };
         self.state.event.replace(Some(Event {
             sequence,
@@ -653,6 +763,9 @@ impl Capture<'_> {
                     .map_err(io::Error::other)
             })
             .await?;
+        if let Some(error) = self.state.stop_error.borrow_mut().take() {
+            return Err(error);
+        }
         let frame = shown.await.map_err(io::Error::other)??;
         if let Some(event) = self.state.event.borrow_mut().as_mut() {
             event.displayed_qpc = Some(frame.presented_qpc);

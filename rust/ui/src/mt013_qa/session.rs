@@ -116,6 +116,16 @@ impl CaptureSession {
         Ok(plan)
     }
 
+    pub(super) async fn stop_trigger(
+        &self,
+        folder: &Path,
+        frequency: u64,
+    ) -> io::Result<ScoreWindow> {
+        let trigger: ScoreWindow = read_at(folder, "STOP-TRIGGER.json", self.deadline).await?;
+        trigger.verify(self, std::process::id(), frequency)?;
+        Ok(trigger)
+    }
+
     pub(super) async fn wait_finished(&self, folder: &Path, session: &str) -> io::Result<()> {
         let row: Finished = read_at(folder, "SCORE-ENDED.json", self.deadline).await?;
         if row.schema != 1

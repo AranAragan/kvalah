@@ -1375,6 +1375,7 @@ mod tests {
             window_pid: 23,
             qpc_zero_ns: zero,
             display: None,
+            stop: None,
         };
         let ui = json!({
             "window_pid": 23,

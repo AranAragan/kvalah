@@ -2,6 +2,7 @@
 use super::{full_gate, *};
 use kvalah_memory_lab::campaign_readiness::{self, Device, UiCandidate, UiMobileStart};
 
+pub(in super::super) mod stop_window;
 pub(in super::super) mod window;
 
 const PROVIDERS: [Role; 3] = [Role::Rog, Role::Mac, Role::S21];
@@ -72,7 +73,50 @@ pub(in super::super) fn capture_window(
     )?;
     let grant = bound.grant();
     let scope = campaign_readiness::ui_session_scope(&grant, &candidate.candidate)?;
-    let generation = grant.generation;
+    own_window(
+        launch,
+        ObserverSpec {
+            scope: &scope,
+            desktop: grant.desktop,
+            image: &candidate.candidate.observer,
+            purpose: ObserverPurpose::Scoring,
+            cpu,
+        },
+        guard,
+        |_, _| Ok(None),
+    )
+}
+
+enum ObserverPurpose {
+    Scoring,
+    Stop,
+}
+
+struct ObserverSpec<'a> {
+    scope: &'a str,
+    desktop: &'a str,
+    image: &'a str,
+    purpose: ObserverPurpose,
+    cpu: u8,
+}
+
+fn own_window(
+    launch: WindowLaunch<'_>,
+    options: ObserverSpec<'_>,
+    guard: &dyn Fn() -> io::Result<()>,
+    mut relay: impl FnMut(&str, u32) -> io::Result<Option<Instant>>,
+) -> io::Result<()> {
+    let (stem, command_mode, trace) = match options.purpose {
+        ObserverPurpose::Scoring => ("ui-observer", "--mt013-ui-capture", "ui-window-trace.json"),
+        ObserverPurpose::Stop => (
+            "ui-stop-observer",
+            "--mt013-ui-stop-capture",
+            "ui-stop-trace.json",
+        ),
+    };
+    let generation = launch.session.generation.to_string();
+    let scope = options.scope;
+    let cpu = options.cpu;
     let image = launch.path.join("ui-observer.exe");
     let pinned = fs::OpenOptions::new()
         .read(true)
@@ -84,20 +128,24 @@ pub(in super::super) fn capture_window(
         image.is_absolute()
             && metadata.is_file()
             && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && fragment::digest_file(&image)? == candidate.candidate.observer,
+            && fragment::digest_file(&image)? == options.image,
         "Dioxus observer differs from the qualified image",
     )?;
     guard()?;
-    let name = format!("ui-observer-{generation}");
+    let name = format!("{stem}-{generation}");
     ensure(
         !launch.path.join(&name).try_exists()?,
         "a Dioxus observer directory exists for this generation",
     )?;
-    let expiry = grant.expires.checked_mul(1000).ok_or_else(invalid)?;
+    let expiry = launch
+        .session
+        .expires
+        .checked_mul(1000)
+        .ok_or_else(invalid)?;
     let request = json!({
         "schema":1, "scope":scope, "generation":generation,
-        "expires_ms":expiry, "observer_sha256":candidate.candidate.observer,
-        "desktop_sha256":grant.desktop, "cpu_cap":cpu,
+        "expires_ms":expiry, "observer_sha256":options.image,
+        "desktop_sha256":options.desktop, "cpu_cap":cpu,
         "coordinator_pid":std::process::id(), "boot_ms":kvalah_platform::kernel_uptime_ms(),
     });
     launch
@@ -109,12 +157,12 @@ pub(in super::super) fn capture_window(
         .map_err(io::Error::other)?;
     let mut command = Command::new(&image);
     command
-        .arg("--mt013-ui-capture")
+        .arg(command_mode)
         .arg(launch.path.join(&name))
         .args([
-            scope.as_str(),
-            generation,
-            candidate.candidate.observer.as_str(),
+            scope,
+            generation.as_str(),
+            options.image,
             &expiry.to_string(),
         ])
         .stdin(Stdio::null())
@@ -139,7 +187,7 @@ pub(in super::super) fn capture_window(
         let started = json!({
             "schema":1,"scope":scope,"generation":generation,
             "window_pid":pid,"process_birth":birth.to_string(),
-            "observer_sha256":candidate.candidate.observer,"cpu_cap":cpu,
+            "observer_sha256":options.image,"cpu_cap":cpu,
         });
         launch
             .profile
@@ -148,6 +196,7 @@ pub(in super::super) fn capture_window(
                 &serde_json::to_vec(&started)?,
             )
             .map_err(io::Error::other)?;
+        let mut stopped = None;
         loop {
             if let Some(exit) = child.try_wait()? {
                 child.drain_after_exit(Duration::from_secs(5))?;
@@ -170,15 +219,25 @@ pub(in super::super) fn capture_window(
                     .map_err(io::Error::other)?;
                 ensure(
                     observation
-                        .read("ui-window-trace.json", 256 * 1024)
+                        .read(trace, 256 * 1024)
                         .map_err(io::Error::other)?
                         .is_some(),
                     "Dioxus observer exited before completing its scoped trace",
                 )?;
                 return Ok(());
             }
-            guard()?;
-            thread::sleep(Duration::from_millis(75));
+            if let Some(deadline) = stopped {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Dioxus Stop presentation did not drain",
+                    ));
+                }
+            } else {
+                guard()?;
+                stopped = relay(&name, pid)?;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
     })();
     match observed {

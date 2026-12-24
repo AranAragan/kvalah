@@ -59,7 +59,7 @@ fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
-fn marker(value: &str) -> bool {
+pub(super) fn marker(value: &str) -> bool {
     u64::from_str_radix(value, 16)
         .is_ok_and(|id| id != 0 && id != u64::MAX && value == format!("{id:016x}"))
 }
@@ -282,6 +282,7 @@ mod tests {
                 qpc_frequency: trace.qpc_frequency,
                 clock_error_ns: 300,
             }),
+            stop: None,
         };
         (trace, expected)
     }

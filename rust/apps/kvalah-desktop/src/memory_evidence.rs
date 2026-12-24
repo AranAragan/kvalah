@@ -669,6 +669,31 @@ pub(crate) fn primary_ui_cuda(
     ui_evidence::work::verify(&receipt, &ui, expected)?;
     let display = read("ui-window-trace.json", 256 * 1024)?;
     ui_evidence::display::verify(&display, &ui, expected)?;
+    let stop = expected
+        .stop
+        .as_ref()
+        .ok_or_else(|| missing("independent Dioxus Stop anchor missing"))?;
+    if expected
+        .display
+        .as_ref()
+        .is_none_or(|display| display.observer_sha256 != stop.observer_sha256)
+    {
+        return Err(io::Error::other(
+            "Dioxus scoring and Stop evidence use different observer builds",
+        ));
+    }
+    let stop_capture = evidence.child("ui-stop", false).map_err(io::Error::other)?;
+    ui_evidence::stopped::verify(stop, &ui, |name| {
+        stop_capture
+            .read(name, 16 * 1024)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Dioxus Stop primary file missing ({name})"),
+                )
+            })
+    })?;
     short_campaign::verify_qualification_scores(
         &receipt,
         &expected.cuda,

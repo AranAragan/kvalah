@@ -261,7 +261,6 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let pinning = lab::digest(&raw);
     let scope = format!("mt01-{}", plan.packet.mode);
     if mode == "--memory-stop" {
-        let ingress_ms = kvalah_platform::kernel_uptime_ms();
         let expected = match args {
             [] => None,
             [value] => {
@@ -272,55 +271,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             }
             _ => return Err(invalid()),
         };
-        let previous = lab::check(path, &pinning, &scope, true)?;
-        let lock = transition_lock(&d)?;
-        let session = lab::check(path, &pinning, &scope, true)?;
-        check(previous.generation == session.generation)?;
-        if expected.is_some_and(|expected| expected != session.generation) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Stop generation differs from current consent",
-            ));
-        }
-        let generation = session.generation.to_string();
-        let consumed = marker_matches(&d, "consumed", &generation)?;
-        let terminal = marker_matches(&d, "terminal", &generation)?;
-        let prepared = marker_matches(&d, "short-network-consumed", &generation)?;
-        check(!terminal || consumed)?;
-        let duplicate = match d.read("revoked", 64).map_err(io::Error::other)? {
-            Some(bytes) => {
-                check(bytes == b"mt01")?;
-                true
-            }
-            None => {
-                d.create("revoked", b"mt01").map_err(io::Error::other)?;
-                false
-            }
-        };
-        let observed = if terminal {
-            "terminal"
-        } else if consumed {
-            "dispatched"
-        } else if prepared {
-            "page-preparation"
-        } else {
-            "before-dispatch"
-        };
-        let acknowledgement =
-            stop_observation(&d, &session, &pinning, ingress_ms, observed, duplicate)
-                .unwrap_or_else(|error| {
-                    eprintln!("Stop acknowledgement capture failed: {error}");
-                    None
-                });
-        drop(lock);
         println!(
             "{}",
-            json!({
-                "generation": generation,
-                "observed": observed,
-                "already_requested": duplicate,
-                "acknowledgement_sha256": acknowledgement,
-            })
+            request_stop(path, &d, &pinning, &scope, expected, false)?
         );
         return Ok(());
     }
@@ -340,6 +293,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-short-preflight"
                 | "--memory-short-observe"
                 | "--memory-short-result"
+                | "--memory-short-ui-stop-observe"
         )
     );
     let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE);
@@ -778,6 +732,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     }
     let ui_observation = mode == "--memory-ui-qualification-observe";
     let ui_window = mode == "--memory-ui-qualification-observe-window";
+    let stop_window = mode == "--memory-short-ui-stop-observe";
     if matches!(
         mode.to_str(),
         Some(
@@ -867,7 +822,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     }
     let ui_run = mode == "--memory-ui-qualification-run";
     let ui_owned = mode == "--memory-ui-qualification-owned";
-    let capture_protected = campaign_command || captured_short || ui_run || ui_owned;
+    let stop_window_requested = (mode == "--memory-short-run" || mode == "--memory-short-owned")
+        && d.read(
+            &format!(
+                "{}-request.json",
+                short::ui_gate::stop_window::name(session.generation)
+            ),
+            4096,
+        )
+        .map_err(io::Error::other)?
+        .is_some();
+    let capture_protected =
+        campaign_command || captured_short || ui_run || ui_owned || stop_window_requested;
     let ui_launch = || short::ui_gate::WindowLaunch {
         path,
         profile: &d,
@@ -904,6 +870,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 )?;
             }
             if !ui_run {
+                if stop_window_requested {
+                    short::ui_gate::stop_window::armed(&admission, &ui_launch())?;
+                }
                 admission.authorize(&root, &plan, &session)?;
             }
             Some(binding)
@@ -966,8 +935,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         } else {
             None
         };
-        let supervised =
-            windows::supervise_with_recovery(path, owned, |authority, generation, lifetime| {
+        let mut milestones = Vec::with_capacity(4);
+        let supervised = windows::supervise_with_observations(
+            path,
+            owned,
+            |authority, generation, lifetime| {
                 if let Some(units) = duty::reconcile_drained(authority, generation, lifetime)? {
                     eprintln!(
                         "{}",
@@ -976,8 +948,22 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     );
                 }
                 Ok(())
-            });
+            },
+            |stage, pid, generation, exit| {
+                if capture.is_some() {
+                    let at = kvalah_platform::appcontainer::monotonic_ns();
+                    milestones.push((stage, pid, generation, exit, at));
+                }
+            },
+        );
         if let Some(capture) = capture {
+            for (stage, pid, generation, exit, at) in milestones {
+                if let Err(error) =
+                    at.and_then(|at| capture.record_owner_stage(stage, pid, generation, exit, at))
+                {
+                    eprintln!("protected owner stage capture failed: {error}");
+                }
+            }
             let observed = capture.record_supervisor(&supervised);
             if supervised.is_ok() {
                 observed?;
@@ -1019,6 +1005,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         || campaign_readiness
         || ui_observation
         || ui_window
+        || stop_window
         || mode == "--memory-short-deliver";
     if ui_owned || mode == "--memory-short-owned" || mode == "--memory-campaign-owned" {
         windows::require_verified_parent()?;
@@ -1064,11 +1051,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     } else {
         None
     };
+    let active_scope = scope.clone();
     let live = move || {
         if let Some(approval) = &campaign_approval {
             approval()?;
         }
-        let current = lab::check(&location, &active_config, &scope, false)?;
+        let current = lab::check(&location, &active_config, &active_scope, false)?;
         let now = wall_seconds()?;
         check(
             Instant::now() < deadline
@@ -1123,6 +1111,24 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             monitor.ui_permit = Some(Box::new(move |row, session, guard| {
                 observer.before_row(row, session, guard)
             }));
+        }
+        if stop_window_requested {
+            let observer = short::ui_gate::stop_window::armed(&admission, &ui_launch())?;
+            ui_scorer_cpu = Some(observer.scorer_cpu(monitor.governor.policy().cpu_target_pct)?);
+            monitor.ui_stop = Some(Box::new(move |session, guard| {
+                observer.trigger(session, guard)
+            }));
+        }
+        if stop_window {
+            let (cpu, _) = short::ui_gate::cpu_shares(monitor.governor.policy().cpu_target_pct)?;
+            monitor.finish_memory_gpu()?;
+            return short::ui_gate::stop_window::observe(
+                &admission,
+                ui_launch(),
+                cpu,
+                monitor.memory_guard.as_deref().ok_or_else(invalid)?,
+                || request_stop(path, &d, &pinning, &scope, Some(session.generation), true),
+            );
         }
         if ui_window {
             let (cpu, _) = short::ui_gate::cpu_shares(monitor.governor.policy().cpu_target_pct)?;
@@ -1184,7 +1190,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             admission.authorize(&root, &plan, &session)?;
         }
         if transfer_only || saved.is_none() {
-            let cpu = if ui_command {
+            let cpu = if let Some(cpu) = ui_scorer_cpu {
+                cpu
+            } else if ui_command {
                 short::ui_gate::cpu_shares(monitor.governor.policy().cpu_target_pct)?.1
             } else {
                 monitor.governor.policy().cpu_target_pct
@@ -1758,6 +1766,84 @@ fn finish_traffic(
     )?;
     let bytes = raw.rx.checked_add(raw.tx).ok_or_else(invalid)?;
     crate::ownership::lab_traffic::finish(&root, &key, bytes)
+}
+
+fn request_stop(
+    path: &Path,
+    profile: &Directory,
+    config: &str,
+    scope: &str,
+    expected: Option<u64>,
+    ui_probe: bool,
+) -> io::Result<Value> {
+    let ingress_ms = kvalah_platform::kernel_uptime_ms();
+    let ingress_qpc = ui_probe
+        .then(|| kvalah_platform::appcontainer::monotonic_ns().ok())
+        .flatten();
+    let previous = lab::check(path, config, scope, true)?;
+    let _lock = transition_lock(profile)?;
+    let session = lab::check(path, config, scope, true)?;
+    check(previous.generation == session.generation)?;
+    if expected.is_some_and(|expected| expected != session.generation) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Stop generation differs from current consent",
+        ));
+    }
+    let generation = session.generation.to_string();
+    let consumed = marker_matches(profile, "consumed", &generation)?;
+    let terminal = marker_matches(profile, "terminal", &generation)?;
+    let prepared = marker_matches(profile, "short-network-consumed", &generation)?;
+    check(!terminal || consumed)?;
+    if ui_probe && (!consumed || terminal) {
+        return Err(io::Error::other(
+            "UI Stop has no still-running protected scorer",
+        ));
+    }
+    let duplicate = match profile.read("revoked", 64).map_err(io::Error::other)? {
+        Some(bytes) => {
+            check(bytes == b"mt01")?;
+            true
+        }
+        None => {
+            profile
+                .create("revoked", b"mt01")
+                .map_err(io::Error::other)?;
+            false
+        }
+    };
+    let observed = if terminal {
+        "terminal"
+    } else if consumed {
+        "dispatched"
+    } else if prepared {
+        "page-preparation"
+    } else {
+        "before-dispatch"
+    };
+    let acknowledgement =
+        stop_observation(profile, &session, config, ingress_ms, observed, duplicate)
+            .unwrap_or_else(|error| {
+                eprintln!("Stop acknowledgement capture failed: {error}");
+                None
+            });
+    let mut response = json!({
+        "generation": generation,
+        "observed": observed,
+        "already_requested": duplicate,
+        "acknowledgement_sha256": acknowledgement,
+    });
+    if ui_probe {
+        if duplicate || acknowledgement.is_none() {
+            return Err(io::Error::other("UI Stop did not produce the original ACK"));
+        }
+        let ingress =
+            ingress_qpc.ok_or_else(|| io::Error::other("UI Stop has no native ingress clock"))?;
+        response["native_ingress_qpc_ns"] = json!(ingress.to_string());
+        response["ack_persisted_qpc_ns"] =
+            json!(kvalah_platform::appcontainer::monotonic_ns()?.to_string());
+    }
+    Ok(response)
 }
 
 fn stop_observation(

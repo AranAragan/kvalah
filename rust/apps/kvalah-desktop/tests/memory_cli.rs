@@ -23,6 +23,7 @@ fn accounting_commands_reach_only_the_enabled_laboratory_path() -> std::io::Resu
         "--memory-ui-qualification-run",
         "--memory-ui-qualification-owned",
         "--memory-ui-qualification-result",
+        "--memory-short-ui-stop-observe",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_kvalah-desktop"))
             .arg(profile.path())

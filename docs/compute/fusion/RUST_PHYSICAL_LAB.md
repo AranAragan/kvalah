@@ -656,6 +656,15 @@ supervisor gives the same Workspace window its recovery period.
 `--memory-ui-qualification-result` replays the accepted scoring receipt
 without dispatching another session.
 
+Exercise Stop in a separate authorized `score-short` profile for `[0]`.
+The profile must bind the same Workspace observer in its immutable route.
+Use `--memory-short-ui-stop-observe` to open the disposable Stop window,
+then use the existing supervised short launcher for that profile. The
+protected loading frame triggers the control in the QA WebView. The
+real Dioxus handler relays the command to the existing native Stop path.
+The scorer waits for revocation before issuing the first row. This
+probe contributes no executing-phase or performance sample.
+
 The evidence review checks `ui-cuda-accepted.json` against the independent
 `ui_work` anchor in the build and the scoped catalog. It derives the 32
 scoring intervals from the signed frames on the MSI monotonic clock and
@@ -667,6 +676,10 @@ QPC frequency and clock error. It reconstructs the 32 input-to-display
 sequences in each of the four windows from the DOM and matching DXGI
 marker observations. Missing or repeated markers, altered event times,
 foreign windows and summaries without the original trace are refused.
+For the separate Stop it also checks the primary files in `ui-stop`
+against `ui_work.stop`. These bind the window and trigger, the real
+UI request, native relay and original ACK, and the supervisor's
+terminal, quiescence, settlement and release observations.
 Presentation evidence is a separate stream. For PresentMon 2.6.1, a scoped
 display identity includes the swap chain, VidPn source and layer. A
 presented frame also needs an unambiguous identifier to join to the UI

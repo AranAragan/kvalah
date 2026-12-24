@@ -15,6 +15,8 @@ pub struct WorkAnchor {
     pub qpc_zero_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<super::display::DisplayAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<super::stopped::StopAnchor>,
 }
 
 #[derive(Serialize)]

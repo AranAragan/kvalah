@@ -224,6 +224,20 @@ impl CampaignCapture {
             .map_err(io::Error::other)
     }
 
+    pub(in super::super) fn record_owner_stage(
+        &self,
+        stage: &'static str,
+        root_pid: u32,
+        owner_generation: Option<u64>,
+        exit_success: Option<bool>,
+        at: u64,
+    ) -> io::Result<()> {
+        self.dir.create(&format!("owner-{stage}.json"), &serde_json::to_vec(&json!({
+            "schema":1,"stage":stage,"root_pid":root_pid,"generation":self.generation,
+            "owner_generation":owner_generation,"exit_success":exit_success,"qpc_ns":at.to_string(),
+        }))?).map_err(io::Error::other)
+    }
+
     pub(in super::super) fn record_supervisor(self, outcome: &io::Result<bool>) -> io::Result<()> {
         let observation = match outcome {
             Ok(success) => {

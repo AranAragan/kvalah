@@ -116,6 +116,8 @@ struct Monitor {
     duty: Option<duty::Duty>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     ui_permit: Option<UiPermit>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    ui_stop: Option<UiStop>,
     initial_dispatch: Option<u8>,
     started: Instant,
     governor: Governor,
@@ -130,6 +132,8 @@ struct Monitor {
 
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
 type UiPermit = Box<dyn FnMut(u32, &str, &dyn Fn() -> io::Result<()>) -> io::Result<()>>;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+type UiStop = Box<dyn FnOnce(&str, &dyn Fn() -> io::Result<()>) -> io::Result<()>>;
 #[cfg(windows)]
 const GPU_SENSOR_WINDOW: Duration = Duration::from_secs(2);
 
@@ -205,6 +209,8 @@ impl Monitor {
             duty: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             ui_permit: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            ui_stop: None,
             initial_dispatch: None,
             #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
             coexist: None,
@@ -799,6 +805,12 @@ impl Monitor {
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             if let Some(score) = &mut self.short_score {
                 score.observe(seq, &session, &res["data"])?;
+            }
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            if seq == 0
+                && let Some(stop) = self.ui_stop.take()
+            {
+                stop(&session, self.memory_guard.as_deref().ok_or_else(invalid)?)?;
             }
             let received = self.started.elapsed().as_micros();
             let at = preparation::moment(self.started);
