@@ -563,6 +563,16 @@ deadline again inside the native endpoint. It consumes the persisted
 qualification marker before opening the listener. Issuing this start proof
 remains part of the protected one-attempt MSI launch path.
 
+The evidence review checks `ui-cuda-accepted.json` against the independent
+`ui_work` anchor in the build and the scoped catalog. It derives the 32
+scoring intervals from the signed frames on the MSI monotonic clock and
+compares all 128 values against the closed reference. The UI capture binds
+its window PID, session, generation and QPC epoch to those intervals.
+Presentation evidence is a separate stream. For PresentMon 2.6.1, a scoped
+display identity includes the swap chain, VidPn source and layer. A
+presented frame also needs an unambiguous identifier to join to the UI
+action.
+
 The protected Desktop starts the page broker in its pre-provisioned
 AppContainer. It checks the pinned image and token, supplies zero inherited
 handles, and waits for the one-process Job to drain. The broker publishes

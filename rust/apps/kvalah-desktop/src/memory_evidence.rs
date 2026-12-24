@@ -11,6 +11,7 @@ use kvalah_memory_lab::{
     ci_evidence, isolation_chain, short_campaign,
     short_pages::Role,
     traffic_evidence::{self, Direction, ProbeAnchor},
+    ui_evidence,
 };
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
@@ -116,6 +117,7 @@ struct InspectionOutput {
     isolation_primary: Verification,
     ci_primary: Verification,
     quality_primary: Verification,
+    ui_cuda_primary: Verification,
     #[serde(rename = "FULL_RUN_ALLOWED")]
     full_run_allowed: bool,
 }
@@ -577,6 +579,59 @@ fn hosted_log(dir: &Directory, id: u64) -> io::Result<Vec<u8>> {
         })
 }
 
+pub(crate) fn primary_ui_cuda(
+    evidence: &Directory,
+    authority: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    anchors: &Anchors,
+) -> io::Result<()> {
+    let missing = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
+    let expected = anchors
+        .ui_work
+        .as_ref()
+        .ok_or_else(|| missing("independent UI CUDA anchors missing"))?;
+    let build: serde_json::Value = serde_json::from_slice(
+        documents
+            .get("build")
+            .ok_or_else(|| missing("build document missing"))?,
+    )?;
+    let declared: ui_evidence::work::WorkAnchor = serde_json::from_value(build["ui_work"].clone())?;
+    if &declared != expected || expected.cuda.desktop != anchors.scope.desktop {
+        return Err(io::Error::other(
+            "UI CUDA anchors differ from the admitted build",
+        ));
+    }
+    let ui = serde_json::from_slice(
+        documents
+            .get("ui")
+            .ok_or_else(|| missing("UI document missing"))?,
+    )?;
+    let read = |name, limit| {
+        evidence
+            .read(name, limit)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing UI qualification primary file ({name})"),
+                )
+            })
+    };
+    let receipt = read("ui-cuda-accepted.json", 512 * 1024)?;
+    let catalog = read(
+        kvalah_memory_lab::ui_qualification::CATALOG_FILE,
+        128 * 1024,
+    )?;
+    ui_evidence::work::verify(&receipt, &ui, expected)?;
+    short_campaign::verify_qualification_scores(
+        &receipt,
+        &expected.cuda,
+        &read_closed_reference(authority)?,
+        Some(&catalog),
+    )?;
+    Ok(())
+}
+
 fn hosted_artifact_inventory(dir: &Directory, run: u64) -> io::Result<Vec<u8>> {
     dir.read(&format!("{run}.json"), DOCUMENT_LIMIT)
         .map_err(io::Error::other)?
@@ -779,6 +834,16 @@ fn inspect(
             reason: error.to_string(),
         },
     };
+    let ui_cuda_primary = match primary_ui_cuda(evidence, authority, &documents, anchors) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "signed CUDA intervals and closed scores match the registered UI run".into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let documents = campaign_evidence::inspect(anchors, &documents);
     let reviewable_index_inputs = documents.verified_summaries == SOURCES.len()
         && transcripts
@@ -787,7 +852,8 @@ fn inspect(
         && traffic_primary.verified
         && isolation_primary.verified
         && ci_primary.verified
-        && quality_primary.verified;
+        && quality_primary.verified
+        && ui_cuda_primary.verified;
     InspectionOutput {
         documents,
         unreadable,
@@ -802,6 +868,7 @@ fn inspect(
         isolation_primary,
         ci_primary,
         quality_primary,
+        ui_cuda_primary,
         full_run_allowed: false,
     }
 }
@@ -1516,12 +1583,18 @@ mod tests {
             partner_pins: BTreeMap::new(),
             traffic_probe: None,
             isolation_probe: None,
+            ui_work: None,
         };
         let first = inspect(&evidence, &evidence, &anchors, None);
         let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
         assert_eq!(blocked.documents.verified_summaries, 0);
         assert_eq!(blocked.documents.sources.len(), 10);
         assert!(!blocked.isolation_primary.verified);
+        assert!(!blocked.ui_cuda_primary.verified);
+        assert_eq!(
+            blocked.ui_cuda_primary.reason,
+            "independent UI CUDA anchors missing"
+        );
         assert_eq!(
             blocked.isolation_primary.reason,
             "independent isolation anchors missing"

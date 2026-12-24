@@ -344,6 +344,26 @@ pub struct ScoredRows {
 }
 
 impl ScoredRows {
+    pub(crate) fn kernel_intervals_ns(&self) -> io::Result<Vec<(u64, u64)>> {
+        let tick = |value: &Value| generation_of(value)?.parse::<u64>().map_err(|_| bad());
+        let spans = self
+            .rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    tick(&row["kernel_started_ns"])?,
+                    tick(&row["kernel_finished_ns"])?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        check(
+            !spans.is_empty()
+                && spans.iter().all(|&(start, end)| start < end)
+                && spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+        )?;
+        Ok(spans)
+    }
+
     pub fn verified_cuda_denials(
         &self,
         frame_key: &str,
@@ -653,19 +673,7 @@ pub fn verify_ui_timing_bound(
     expected: &CudaReceiptAnchor,
 ) -> io::Result<UiTimingBound> {
     let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
-    let tick = |value: &Value| -> io::Result<u64> {
-        generation_of(value)?.parse::<u64>().map_err(|_| bad())
-    };
-    let spans = scored
-        .rows
-        .iter()
-        .map(|row| {
-            Ok((
-                tick(&row["kernel_started_ns"])?,
-                tick(&row["kernel_finished_ns"])?,
-            ))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let spans = scored.kernel_intervals_ns()?;
     let (work_duration_ns, scoring_span_ns, best_case_scheduled_events) = ui_capacity(&spans)?;
     let zero_delay_consecutive_grid_capacity = consecutive_ui_ticks(&spans);
     Ok(UiTimingBound {
@@ -678,7 +686,7 @@ pub fn verify_ui_timing_bound(
         minimum_scheduled_span_ns: 7_750_000_000,
         best_case_scheduled_events,
         zero_delay_consecutive_grid_capacity,
-        insufficient_even_with_zero_input_latency: best_case_scheduled_events < 32,
+        insufficient_even_with_zero_input_latency: zero_delay_consecutive_grid_capacity < 32,
     })
 }
 
@@ -1332,6 +1340,94 @@ mod tests {
             anchor.receipt_sha256 = hex(&hash(&raw));
             assert!(anchored_cuda_receipt(&raw, &anchor).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ui_kernel_windows_are_derived_from_one_signed_session() -> io::Result<()> {
+        use crate::ui_evidence::work::{self, WorkAnchor};
+
+        let zero = 10_000_000_000_u64;
+        let spans: Vec<_> = (0..32_u64)
+            .map(|ordinal| json!({"start_ms": ordinal * 250 + 1, "end_ms": ordinal * 250 + 30}))
+            .collect();
+        let rows: Vec<_> = Selection::ScoreUiQualificationV1
+            .indices()
+            .iter()
+            .enumerate()
+            .map(|(ordinal, index)| {
+                let offset = zero + ordinal as u64 * 250_000_000;
+                json!({
+                    "source_index": index,
+                    "kernel_started_ns": (offset + 1_000_000).to_string(),
+                    "kernel_finished_ns": (offset + 30_000_000).to_string()
+                })
+            })
+            .collect();
+        let (receipt, mut cuda) = test_ui_receipt(rows.clone());
+        let raw = serde_json::to_vec(&receipt)?;
+        cuda.receipt_sha256 = hex(&hash(&raw));
+        let aligned_bound = verify_ui_timing_bound(&raw, &cuda)?;
+        assert_eq!(aligned_bound.zero_delay_consecutive_grid_capacity, 32);
+        assert!(!aligned_bound.insufficient_even_with_zero_input_latency);
+        let mut anchor = WorkAnchor {
+            cuda,
+            window_pid: 23,
+            qpc_zero_ns: zero,
+        };
+        let ui = json!({
+            "window_pid": 23,
+            "session": "ui-score-test-fixture",
+            "generation": "7",
+            "clock": "windows-qpc",
+            "qpc_zero_ns": zero.to_string(),
+            "work": {"pid": 21, "session": "ui-score-test-fixture", "generation": "7", "kernel_intervals": spans}
+        });
+        assert_eq!(
+            serde_json::to_value(work::verify(&raw, &ui, &anchor)?)?["verified_intervals"],
+            32
+        );
+        for (field, replacement) in [
+            ("pid", json!(24)),
+            ("generation", json!("8")),
+            ("session", json!("earlier-session")),
+            (
+                "kernel_intervals",
+                json!([{"start_ms": 0, "end_ms": 8_000}]),
+            ),
+        ] {
+            let mut changed = ui.clone();
+            changed["work"][field] = replacement;
+            assert!(work::verify(&raw, &changed, &anchor).is_err());
+        }
+        let mut moved = ui.clone();
+        moved["work"]["kernel_intervals"][0]["end_ms"] = json!(100.);
+        assert!(work::verify(&raw, &moved, &anchor).is_err());
+        let mut stale = ui.clone();
+        stale["qpc_zero_ns"] = json!((zero - 500_000).to_string());
+        assert!(work::verify(&raw, &stale, &anchor).is_err());
+
+        let mut sparse = rows.clone();
+        for (ordinal, row) in sparse.iter_mut().enumerate() {
+            let offset = zero + ordinal as u64 * 500_000_000;
+            row["kernel_started_ns"] = json!((offset + 1_000_000).to_string());
+            row["kernel_finished_ns"] = json!((offset + 30_000_000).to_string());
+        }
+        let (receipt, mut sparse_anchor) = test_ui_receipt(sparse);
+        let sparse_raw = serde_json::to_vec(&receipt)?;
+        sparse_anchor.receipt_sha256 = hex(&hash(&sparse_raw));
+        let sparse_bound = verify_ui_timing_bound(&sparse_raw, &sparse_anchor)?;
+        assert_eq!(sparse_bound.best_case_scheduled_events, 32);
+        assert_eq!(sparse_bound.zero_delay_consecutive_grid_capacity, 1);
+        assert!(sparse_bound.insufficient_even_with_zero_input_latency);
+
+        let mut wrong_rows = rows;
+        wrong_rows[1]["kernel_started_ns"] = json!((zero + 29_000_000).to_string());
+        let (overlapping, mut new_anchor) = test_ui_receipt(wrong_rows);
+        let raw = serde_json::to_vec(&overlapping)?;
+        new_anchor.receipt_sha256 = hex(&hash(&raw));
+        anchor.cuda = new_anchor;
+        assert!(work::verify(&raw, &ui, &anchor).is_err());
         Ok(())
     }
 

@@ -22,6 +22,7 @@ struct BuildEvidence {
     android_native: String,
     traffic_probe: Option<ProbeAnchor>,
     isolation_probe: Option<IsolationAnchor>,
+    ui_work: Option<kvalah_memory_lab::ui_evidence::work::WorkAnchor>,
 }
 
 struct Approved {
@@ -288,6 +289,7 @@ fn approved(
             // bytes. The offline review receives its anchors independently.
             traffic_probe: build.traffic_probe.take(),
             isolation_probe: build.isolation_probe.take(),
+            ui_work: build.ui_work.take(),
         };
         let inspection = campaign_evidence::inspect(&anchors, &documents);
         let reasons = inspection
@@ -314,6 +316,7 @@ fn approved(
             documents.get("quality").map(Vec::as_slice),
             &anchors.scope,
         )?;
+        memory_evidence::primary_ui_cuda(&evidence, authority, &documents, &anchors)?;
     }
     Ok(Approved { approval, build })
 }
@@ -575,6 +578,7 @@ mod tests {
             partner_pins: BTreeMap::new(),
             traffic_probe: None,
             isolation_probe: None,
+            ui_work: None,
         };
         let documents = BTreeMap::from([("traffic".into(), br#"{"rows_scored":3}"#.to_vec())]);
         let raw = BTreeMap::new();

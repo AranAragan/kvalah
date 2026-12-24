@@ -9,6 +9,15 @@ pub struct PresentationAnchors {
     pub application: String,
     pub renderer_pid: u32,
     pub swap_chain_hex: String,
+    #[serde(default)]
+    pub display_plane: Option<DisplayPlane>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayPlane {
+    pub vidpn_source_id: u32,
+    pub layer_index: u32,
 }
 
 #[derive(Serialize)]
@@ -17,6 +26,8 @@ struct DisplayedFrame {
     cpu_start_qpc: u64,
     display_latency_ms: f64,
     displayed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_plane: Option<DisplayPlane>,
 }
 
 #[derive(Serialize)]
@@ -27,6 +38,8 @@ pub struct PresentationReport {
     frames_without_display_observation: usize,
     displayed_frames_without_present_id: usize,
     frames_on_other_swap_chains: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frames_on_other_display_planes: Option<usize>,
     displayed_frames: Vec<DisplayedFrame>,
 }
 
@@ -82,6 +95,14 @@ pub fn review(raw: &[u8], anchors: &PresentationAnchors) -> io::Result<Presentat
         .and_then(|indices| indices.try_into().ok())
         .ok_or_else(|| invalid("missing QPC or display observation columns"))?;
     let [app, pid, swap, cpu, latency, duration, present_id] = columns;
+    let plane_columns = match (
+        header.iter().position(|name| *name == "VidPnSourceId"),
+        header.iter().position(|name| *name == "LayerIndex"),
+    ) {
+        (Some(source), Some(layer)) => Some((source, layer)),
+        (None, None) if anchors.display_plane.is_none() => None,
+        _ => return Err(invalid("missing display plane identity columns")),
+    };
     let mut report = PresentationReport {
         csv_sha256,
         renderer_pid: anchors.renderer_pid,
@@ -89,6 +110,7 @@ pub fn review(raw: &[u8], anchors: &PresentationAnchors) -> io::Result<Presentat
         frames_without_display_observation: 0,
         displayed_frames_without_present_id: 0,
         frames_on_other_swap_chains: 0,
+        frames_on_other_display_planes: anchors.display_plane.map(|_| 0),
         displayed_frames: Vec::new(),
     };
     let mut ids = BTreeSet::new();
@@ -104,6 +126,20 @@ pub fn review(raw: &[u8], anchors: &PresentationAnchors) -> io::Result<Presentat
         }
         if chain(cells[swap])? != expected_chain {
             report.frames_on_other_swap_chains += 1;
+            continue;
+        }
+        let display_plane = if let Some((source, layer)) = plane_columns {
+            Some(DisplayPlane {
+                vidpn_source_id: cells[source].parse().map_err(io::Error::other)?,
+                layer_index: cells[layer].parse().map_err(io::Error::other)?,
+            })
+        } else {
+            None
+        };
+        if let Some(outside_plane) = &mut report.frames_on_other_display_planes
+            && display_plane != anchors.display_plane
+        {
+            *outside_plane += 1;
             continue;
         }
         report.observations_on_expected_swap_chain += 1;
@@ -129,14 +165,15 @@ pub fn review(raw: &[u8], anchors: &PresentationAnchors) -> io::Result<Presentat
             report.displayed_frames_without_present_id += 1;
             continue;
         }
-        if !ids.insert(present_id) {
-            return Err(invalid("ambiguous PresentId on the pinned swap chain"));
+        if !ids.insert((display_plane, present_id)) {
+            return Err(invalid("ambiguous PresentId on the same display plane"));
         }
         report.displayed_frames.push(DisplayedFrame {
             present_id,
             cpu_start_qpc,
             display_latency_ms,
             displayed_ms,
+            display_plane,
         });
     }
     if report.observations_on_expected_swap_chain == 0 {
@@ -163,6 +200,7 @@ mod tests {
             application: "msedgewebview2.exe".into(),
             renderer_pid: 41,
             swap_chain_hex: "6000".into(),
+            display_plane: None,
         }
     }
 
@@ -184,5 +222,34 @@ mod tests {
         ] {
             assert!(review(changed.as_bytes(), &anchors(changed.as_bytes())).is_err());
         }
+    }
+
+    #[test]
+    fn display_ids_are_scoped_to_the_vidpn_source_and_layer() {
+        let csv = concat!(
+            "Application,ProcessID,SwapChainAddress,CPUStartQPC,DisplayLatency,DisplayedTime,PresentId,VidPnSourceId,LayerIndex\n",
+            "msedgewebview2.exe,41,0x6000,17430,2.3040,16.6670,841,0,1\n",
+            "msedgewebview2.exe,41,0x6000,17830,2.3040,16.6670,841,1,1\n",
+            "msedgewebview2.exe,41,0x6000,18230,2.3040,16.6670,841,1,2\n",
+        );
+        let mut expected = anchors(csv.as_bytes());
+        let all = review(csv.as_bytes(), &expected).unwrap();
+        assert_eq!(all.displayed_frames.len(), 3);
+        let plane = DisplayPlane {
+            vidpn_source_id: 1,
+            layer_index: 1,
+        };
+        expected.display_plane = Some(plane);
+        let filtered = review(csv.as_bytes(), &expected).unwrap();
+        assert_eq!(filtered.frames_on_other_display_planes, Some(2));
+        assert_eq!(filtered.displayed_frames.len(), 1);
+        assert_eq!(filtered.displayed_frames[0].display_plane, Some(plane));
+        assert_eq!(filtered.displayed_frames[0].cpu_start_qpc, 17830);
+
+        let duplicate = csv.replace(",841,1,2", ",841,1,1");
+        expected.csv_sha256 = crate::hex(&crate::hash(duplicate.as_bytes()));
+        assert!(review(duplicate.as_bytes(), &expected).is_err());
+        expected.csv_sha256 = crate::hex(&crate::hash(CAPTURE.as_bytes()));
+        assert!(review(CAPTURE.as_bytes(), &expected).is_err());
     }
 }

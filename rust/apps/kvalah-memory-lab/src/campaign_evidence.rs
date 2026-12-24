@@ -57,6 +57,8 @@ pub struct Anchors {
     pub traffic_probe: Option<crate::traffic_evidence::ProbeAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_probe: Option<crate::isolation_chain::IsolationAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_work: Option<ui_evidence::work::WorkAnchor>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -593,6 +595,7 @@ mod tests {
                 .collect(),
             traffic_probe: None,
             isolation_probe: None,
+            ui_work: None,
             partner_pins: PEERS
                 .into_iter()
                 .zip(['a', 'b', 'c'])
