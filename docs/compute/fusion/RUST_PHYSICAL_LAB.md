@@ -619,6 +619,13 @@ For an incomplete transfer, supply neither a transcript digest nor a
 transport directory. The report then covers only the confirmed local
 ledger and provider signature.
 
+Both `inspect` and native admission check `quota.json` against the original
+files under `quota-primary`. Keep the pinned calibration in `calibration`,
+the MSI batch and peer settlements in `msi`, and each desktop provider's
+records in `rog` and `mac`. The `s21-outcome.json` member keeps the exact
+Android bytes. The release intake requires one matching signed short
+transfer across the four devices and separate calibrated carried balances.
+
 The campaign wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with

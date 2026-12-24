@@ -285,7 +285,7 @@ pub struct QuotaReview {
     returned_bytes: i64,
     daily_remaining_bytes: i64,
     qa_remaining_bytes: i64,
-    transport: Option<android_wire::WireOutcome>,
+    pub transport: Option<android_wire::WireOutcome>,
 }
 
 fn invalid(reason: &'static str) -> io::Error {

@@ -1,10 +1,25 @@
 //! Offline reconciliation of the provider's atomic ledger writes and signed wire binding.
 use super::{Directory, LIMIT, Ledger, LedgerWrite};
 use crate::memory_evidence::read_member;
-use kvalah_memory_lab::{host_quota, planned_wire_window, short_pages::Role, traffic_evidence};
+use kvalah_memory_lab::{
+    QuotaAnchors, android_wire, campaign_evidence, host_quota, planned_wire_window,
+    short_pages::Role, traffic_evidence, verify_android_quota,
+};
 use kvalah_protocol::hash::sha256;
 use serde::{Deserialize, Serialize};
-use std::{ffi::OsString, io, path::Path};
+use serde_json::Value;
+use std::{collections::BTreeMap, ffi::OsString, io, path::Path};
+
+pub(crate) mod coordinator;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CampaignPrimary {
+    calibration_anchors_sha256: String,
+    coordinator: coordinator::Pins,
+    providers: BTreeMap<Role, Anchors>,
+    s21_outcome_sha256: String,
+}
 
 const RECORD_LIMIT: u64 = 512 * 1024;
 
@@ -189,7 +204,7 @@ fn member(dir: &Directory, name: &str, limit: u64) -> io::Result<Vec<u8>> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("provider evidence missing ({name})"),
+                format!("primary quota evidence missing ({name})"),
             )
         })
 }
@@ -269,6 +284,92 @@ fn review<'a>(
         storage_terminal: settled.storage_ok,
         signed_witness_verified: true,
     })
+}
+
+/// All four original ledgers use the same already reviewed short transfer.
+pub(crate) fn primary(
+    evidence: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    anchors: &campaign_evidence::Anchors,
+    transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
+) -> io::Result<()> {
+    let quota: Value = serde_json::from_slice(
+        documents
+            .get("quota")
+            .ok_or_else(|| invalid("quota document is missing"))?,
+    )?;
+    let sources: CampaignPrimary = serde_json::from_value(quota["primary"].clone())
+        .map_err(|_| invalid("quota document lacks the primary ledger and calibration pins"))?;
+    let isolation = anchors.isolation_probe.as_ref().ok_or_else(|| {
+        invalid("quota requires the same independently pinned receiver grants as isolation")
+    })?;
+    let hardware = evidence
+        .child("quota-primary", false)
+        .map_err(io::Error::other)?;
+    let calibration = hardware
+        .child("calibration", false)
+        .map_err(io::Error::other)?;
+    super::calibration::review_campaign(
+        &calibration,
+        &sources.calibration_anchors_sha256,
+        &anchors.scope,
+        &quota["samples"],
+    )?;
+    if !sources.providers.keys().copied().eq([Role::Rog, Role::Mac]) {
+        return Err(invalid("both desktop quota providers are required"));
+    }
+    let msi = hardware.child("msi", false).map_err(io::Error::other)?;
+    coordinator::verify(&msi, &sources.coordinator, anchors, transcripts)?;
+    for (role, expected) in &sources.providers {
+        let receiver = &isolation.receivers[role];
+        if expected.commit != anchors.scope.commit
+            || expected.tree != anchors.scope.tree
+            || expected.scope.role != *role
+            || expected.scope.run != receiver.grant.run()
+            || expected.scope.grant != receiver.grant.subject()?
+            || expected.scope.peer != receiver.receiver_cert_sha256
+            || expected.scope.local_identity != receiver.provider_cert_sha256
+            || anchors.peer_binaries.get(role.name()) != Some(&expected.scope.desktop_sha256)
+        {
+            return Err(invalid(
+                "provider quota scope differs from the enrolled candidate and read grant",
+            ));
+        }
+        let profile = hardware
+            .child(role.name(), false)
+            .map_err(io::Error::other)?;
+        if !review(&profile, Some(evidence), expected)?.transcript_binding_verified {
+            return Err(invalid("provider quota lacks a signed G/X binding"));
+        }
+    }
+    let phone = &isolation.receivers[&Role::S21];
+    let trace = &transcripts[&Role::S21];
+    let plan_len = u32::try_from(phone.grant.reads().len() + 1).map_err(io::Error::other)?;
+    let wire = android_wire::Expected {
+        run: phone.grant.run().into(),
+        pin: phone.provider_cert_sha256.clone(),
+        subject: phone.grant.subject()?,
+        reservation: planned_wire_window(plan_len)?,
+        exporter_binding: Some(trace.exporter_binding().into()),
+    };
+    let raw = member(&hardware, "s21-outcome.json", 8192)?;
+    let report = verify_android_quota(
+        &raw,
+        &QuotaAnchors {
+            outcome_sha256: sources.s21_outcome_sha256,
+            qa: false,
+            wire: Some(wire),
+        },
+    )?;
+    if report
+        .transport
+        .is_none_or(|proof| !proof.authenticated || !proof.row.ok)
+    {
+        return Err(invalid(
+            "S21 quota has no matching successful signed transport receipt",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {

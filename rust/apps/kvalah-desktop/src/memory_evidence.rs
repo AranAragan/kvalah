@@ -116,6 +116,7 @@ struct InspectionOutput {
     unsigned_request: Option<ApprovalRequest>,
     traffic_primary: PrimaryTraffic,
     isolation_primary: Verification,
+    quota_primary: Verification,
     ci_primary: Verification,
     compatibility_ancestry: Verification,
     quality_primary: Verification,
@@ -876,6 +877,19 @@ fn inspect(
             reason: error.to_string(),
         },
     };
+    let quota_primary = match crate::ownership::lab_traffic::review::primary(
+        evidence, &documents, anchors, &checked,
+    ) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "calibration and all four primary ledgers match the authorized short transfer"
+                .into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let ci_primary = match primary_ci(
         evidence,
         documents.get("ci").map(Vec::as_slice),
@@ -948,6 +962,7 @@ fn inspect(
             .all(|provider: &ProviderCheck| provider.error.is_none())
         && traffic_primary.verified
         && isolation_primary.verified
+        && quota_primary.verified
         && ci_primary.verified
         && compatibility_ancestry.verified
         && quality_primary.verified
@@ -965,6 +980,7 @@ fn inspect(
         unsigned_request: None,
         traffic_primary,
         isolation_primary,
+        quota_primary,
         ci_primary,
         compatibility_ancestry,
         quality_primary,
@@ -1707,8 +1723,15 @@ mod tests {
             apk: "5".repeat(64),
             android_native: "6".repeat(64),
             cargo_lock: "7".repeat(64),
-            peer_binaries: BTreeMap::new(),
-            partner_pins: BTreeMap::new(),
+            peer_binaries: PEERS
+                .into_iter()
+                .map(|role| (role.into(), "8".repeat(64)))
+                .collect(),
+            partner_pins: PEERS
+                .into_iter()
+                .zip(['a', 'b', 'c'])
+                .map(|(role, digit)| (role.into(), digit.to_string().repeat(64)))
+                .collect(),
             traffic_probe: None,
             isolation_probe: None,
             ui_work: None,
@@ -1719,6 +1742,7 @@ mod tests {
         assert_eq!(blocked.documents.verified_summaries, 0);
         assert_eq!(blocked.documents.sources.len(), 10);
         assert!(!blocked.isolation_primary.verified);
+        assert!(!blocked.quota_primary.verified);
         assert!(!blocked.ui_cuda_primary.verified);
         assert!(!blocked.stop_ack_primary.verified);
         assert!(!blocked.compatibility_ancestry.verified);
@@ -1732,6 +1756,28 @@ mod tests {
         );
         assert!(!blocked.full_run_allowed && blocked.unsigned_request.is_none());
         assert!(!home.path().join("INDEX.json").exists());
+
+        let quota = serde_json::to_vec(&serde_json::json!({
+            "scope":anchors.scope,
+            "samples":[
+                {"event":"forward-roll","before":60,"after":60,"bound":200,
+                 "open_before":60,"open_after":60,"day_before":7,"day_after":8},
+                {"event":"backward-day","before":60,"after":60,"bound":200,"denied_bytes":0},
+                {"event":"restart","before":60,"after":60,"bound":200},
+                {"event":"lot-rejected","before":60,"after":60,"bound":200,"denied_bytes":0},
+                {"event":"duplicate-receipt","before":60,"after":60,"bound":200},
+            ]
+        }))?;
+        evidence
+            .create("quota.json", &quota)
+            .map_err(io::Error::other)?;
+        let summary = inspect(&evidence, &evidence, &anchors, None);
+        assert_eq!(summary.documents.verified_summaries, 1);
+        assert!(!summary.quota_primary.verified && !summary.reviewable_index_inputs);
+        assert_eq!(
+            summary.quota_primary.reason,
+            "quota document lacks the primary ledger and calibration pins"
+        );
 
         let original = b"prior incomplete index";
         evidence

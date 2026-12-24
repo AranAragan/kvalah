@@ -458,3 +458,65 @@ pub(crate) fn review_cli(mut args: impl Iterator<Item = OsString>) -> io::Result
     println!();
     Ok(())
 }
+
+pub(super) fn review_campaign(
+    directory: &Directory,
+    pin: &str,
+    scope: &kvalah_memory_lab::campaign_evidence::Scope,
+    samples: &Value,
+) -> io::Result<()> {
+    let raw = directory
+        .read("anchors.json", 16 * 1024)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("quota calibration anchors missing"))?;
+    if sha256(&raw).to_string() != pin {
+        return Err(io::Error::other("quota calibration anchor digest differs"));
+    }
+    let anchors: Anchors = serde_json::from_slice(&raw)?;
+    if anchors.commit != scope.commit
+        || anchors.tree != scope.tree
+        || anchors.collector_sha256 != scope.desktop
+        || anchors.journal_sha256.is_none()
+    {
+        return Err(io::Error::other(
+            "quota calibration describes another build or lacks primary transitions",
+        ));
+    }
+    let review = replay(directory, &anchors)?;
+    let actual = samples
+        .as_array()
+        .ok_or_else(|| io::Error::other("quota transition summary missing"))?;
+    for step in TRANSITIONS
+        .iter()
+        .filter(|step| !matches!(step.event, "zero-wire" | "unknown-wire"))
+    {
+        let before = &review["primary_snapshots"][step.before];
+        let after = &review["primary_snapshots"][step.after];
+        let mut matched = actual.iter().filter(|row| row["event"] == step.event);
+        let row = matched.next().ok_or_else(|| {
+            io::Error::other(format!(
+                "missing calibrated quota transition ({})",
+                step.event
+            ))
+        })?;
+        let same = row["before"] == before["charged_bytes"]
+            && row["after"] == after["charged_bytes"]
+            && row["bound"] == BOUND
+            && matched.next().is_none();
+        let details = if step.event == "forward-roll" {
+            row["open_before"] == before["open_bytes"]
+                && row["open_after"] == after["open_bytes"]
+                && row["day_before"] == before["day"]
+                && row["day_after"] == after["day"]
+        } else {
+            !step.denied || row["denied_bytes"] == 0
+        };
+        if !same || !details {
+            return Err(io::Error::other(format!(
+                "quota claim differs from the original calibrated transition ({})",
+                step.event
+            )));
+        }
+    }
+    Ok(())
+}

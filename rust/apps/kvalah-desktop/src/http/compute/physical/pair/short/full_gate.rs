@@ -356,7 +356,9 @@ fn require_primary_fragments(
     memory_evidence::primary_traffic(documents, &transcripts, anchors, authority)
         .map_err(|error| io::Error::other(format!("campaign traffic application: {error}")))?;
     memory_evidence::primary_isolation(evidence, documents, &transcripts, anchors)
-        .map_err(|error| io::Error::other(format!("campaign isolation: {error}")))
+        .map_err(|error| io::Error::other(format!("campaign isolation: {error}")))?;
+    crate::ownership::lab_traffic::review::primary(evidence, documents, anchors, &transcripts)
+        .map_err(|error| io::Error::other(format!("campaign quota: {error}")))
 }
 
 pub(in super::super) fn require_static(
