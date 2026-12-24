@@ -170,7 +170,15 @@ runtime authentication separately from offline signature verification.
 cargo +1.89.0 run --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example review_registered_storage -- <worker.json> <coordinator.json> <build.json> <new-report.json>
 ~~~
 
-CI and Offload use the same `queued-rust-offload-routing` topology policy. It checks the actual policy selection, route capture and Rust verdict, the Storage tests, macOS self-update, and both fail-closed ARM64 MSRV commands. Older checkouts keep their own topology policies.
+CI and Offload use the same `queued-rust-native-runtime` topology policy. It checks the policy selected by both workflows, the native route verdict, the Storage tests, macOS self-update, and both ARM64 MSRV commands. The Native job also verifies its exact Git checkout, runner architecture, compiler and lockfile in Rust. Node supplies its version and architecture for the separate historical oracle. Older checkouts keep their own topology policies.
+
+To recheck the Native environment offline, provide the original `platform.txt`
+and `toolchain.log`, the observed Node values and a checkout of the recorded
+commit with the registered oracle Git object available.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- <checkout> <candidate-sha> <host-triple> <platform.txt> <toolchain.log> <node-version> <node-architecture>
+~~~
 
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON

@@ -15,7 +15,6 @@ permissions:
 
 env:
   RUST01_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
-  RUST01_ORIGINAL_LOCK: 24a7e49a95e6d306d4c1828fd661915d06e818205080427bbdb581a22bdc3002
   RUST01_EVIDENCE: rust/target/rust01-evidence
 
 jobs:
@@ -28,17 +27,14 @@ jobs:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             binary: kvalah-ctl.exe
-            node_arch: x64
             execution_minutes: 80
           - os: macos-26
             target: aarch64-apple-darwin
             binary: kvalah-ctl
-            node_arch: arm64
             execution_minutes: 70
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             binary: kvalah-ctl
-            node_arch: x64
             execution_minutes: 60
     runs-on: ${{ matrix.os }}
     concurrency:
@@ -73,8 +69,8 @@ jobs:
       - name: Verify native architecture and candidate
         env:
           EXPECTED_HOST: ${{ matrix.target }}
-          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUST01_EVIDENCE"
           {
             printf 'commit=%s\n' "$(git rev-parse HEAD)"
@@ -83,26 +79,13 @@ jobs:
             printf 'runner_os=%s\nrunner_arch=%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
             printf 'run_id=%s\nrun_attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           } | tee "$RUST01_EVIDENCE/platform.txt"
-          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
-          if [ "$EXPECTED_HOST" = 'aarch64-apple-darwin' ]; then
-            test "$(uname -m)" = arm64
-            test "$RUNNER_ARCH" = ARM64
-          fi
           (cd rust && rustup show && rustc -vV && cargo -V) 2>&1 | tee "$RUST01_EVIDENCE/toolchain.log"
-          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx "host: $EXPECTED_HOST"
-          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx 'release: 1.100.1'
-          node --input-type=module - <<'NODE' | tee "$RUST01_EVIDENCE/runtime.json"
-          import { createHash } from 'node:crypto';
-          import { execFileSync } from 'node:child_process';
-          import { readFileSync } from 'node:fs';
-          const lock = createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex');
-          const runtime = { node: process.version, node_arch: process.arch, cargo_lock_sha256: lock };
-          console.log(JSON.stringify(runtime));
-          const gitLock = rev => createHash('sha256').update(execFileSync('git',['show',rev+':rust/Cargo.lock'])).digest('hex');
-          if (runtime.node !== 'v24.20.0' || runtime.node_arch !== process.env.EXPECTED_NODE_ARCH ||
-              lock !== gitLock(process.env.RUST01_CANDIDATE) ||
-              gitLock('76599d18ae4961f756ec72a06d94ed9ebf9eb95a') !== process.env.RUST01_ORIGINAL_LOCK) process.exitCode = 1;
-          NODE
+          node_version="$(node --version)"
+          node_arch="$(node -p process.arch)"
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \
+            "$PWD" "$RUST01_CANDIDATE" "$EXPECTED_HOST" "$RUST01_EVIDENCE/platform.txt" \
+            "$RUST01_EVIDENCE/toolchain.log" "$node_version" "$node_arch" | tee "$RUST01_EVIDENCE/runtime.json"
       - name: Check out the immutable Node oracle separately from the candidate
         run: |
           oracle="$RUNNER_TEMP/kvalah-node-oracle"
