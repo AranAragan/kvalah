@@ -469,6 +469,8 @@ const NATIVE_PRIVATE_UI_SCORE: &str = r"--skip short_campaign::tests::registered
 const OFFLOAD_ROUTING_CAPTURE: &str = r#"python -X utf8 -B rust/tests/offload/verify_auto.py "$binary" "$evidence/auto.json" "$OFFLOAD_SHA" --capture-only"#;
 const OFFLOAD_ROUTING_REVIEW: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_routing -- \";
 const OFFLOAD_ROUTING_EVIDENCE: &str = r#""$evidence/auto.json" "$OFFLOAD_SHA" --binary "$binary" > "$evidence/auto-rust-review.json""#;
+const OFFLOAD_AST_LINUX_ARGUMENTS: &str = r#"if [ "$RUNNER_OS" = Linux ]; then set -- --real --coverage-output "$evidence/typescript-coverage.json"; fi"#;
+const OFFLOAD_AST_BENCHMARK: &str = r#"python -X utf8 -B rust/tests/offload/bench_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --pairs 12 --cold-pairs 4 "$@" --output "$evidence/ast-benchmark.json""#;
 const STORAGE_TEST: &str = "cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib registered_storage::tests";
 const UPDATE_SMOKE: &str = r#"node scripts/mac-update-smoke.mjs release "$RUNNER_TEMP/kvalah-macos-zip/release/examples/verify_macos_archive""#;
 
@@ -768,6 +770,17 @@ fn check_migrated_acceptance_entrypoints(
         ),
         (OFFLOAD, "offload") => {
             let script = required_script(body, "Native stdio acceptance and paired performance")?;
+            if native_runtime {
+                require(
+                    script.ends_with(&[
+                        "set --",
+                        OFFLOAD_AST_LINUX_ARGUMENTS,
+                        OFFLOAD_AST_BENCHMARK,
+                        "git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs",
+                    ]),
+                    "Offload must run paired AST workloads on every platform and retain Linux coverage",
+                )?;
+            }
             require(
                 script.first() == Some(&"set -euo pipefail")
                     && script.windows(3).any(|calls| {
@@ -1175,6 +1188,11 @@ mod tests {
                 offload.replace(OFFLOAD_TOPOLOGY_RUNTIME, OFFLOAD_TOPOLOGY_ROUTING),
             ),
             (OFFLOAD, offload.replace(OFFLOAD_ROUTING_REVIEW, "true")),
+            (
+                OFFLOAD,
+                offload.replace(OFFLOAD_AST_LINUX_ARGUMENTS, "true"),
+            ),
+            (OFFLOAD, offload.replace(OFFLOAD_AST_BENCHMARK, "true")),
             (WORKSPACE, workspace.replace(STORAGE_TEST, "true")),
             (
                 NATIVE,
