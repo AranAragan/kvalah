@@ -477,6 +477,13 @@ generation, run, receiver PID and QPC ordering. A connection intent alone leaves
 dispatch unknown. Acceptance still requires the verified terminal and confirmed
 Job drain.
 
+Native capture anchors may include `owner_stages` with
+`terminal_sha256`, `quiescent_sha256`, `settled_sha256` and
+`release_sha256`. Provide the digests of the corresponding original
+`owner-*.json` files bound to the exact launch request. A verified drain remains visible
+when later reconciliation has an unknown outcome. Settlement and release
+appear only when their own milestones are present.
+
 Native capture review recognizes the registered 32-question UI qualification
 through the same selection and receipt format as the launcher. It checks the
 frozen input, protocol and signed row order. A successful UI qualification

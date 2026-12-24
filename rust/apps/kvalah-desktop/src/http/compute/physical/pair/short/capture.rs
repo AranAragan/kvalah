@@ -143,6 +143,7 @@ pub(in super::super) struct CampaignCapture {
     diagnostics: File,
     started: Instant,
     generation: String,
+    request_sha256: String,
 }
 
 impl CampaignCapture {
@@ -184,6 +185,7 @@ impl CampaignCapture {
             diagnostics,
             started,
             generation: binding.generation.clone(),
+            request_sha256: sha256(&request).to_string(),
         })
     }
 
@@ -244,6 +246,7 @@ impl CampaignCapture {
     ) -> io::Result<()> {
         self.dir.create(&format!("owner-{stage}.json"), &serde_json::to_vec(&json!({
             "schema":1,"stage":stage,"root_pid":root_pid,"generation":self.generation,
+            "request_sha256":self.request_sha256,
             "owner_generation":owner_generation,"exit_success":exit_success,"qpc_ns":at.to_string(),
         }))?).map_err(io::Error::other)
     }

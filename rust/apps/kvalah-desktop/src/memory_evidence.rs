@@ -1,5 +1,6 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
+mod capture_owner;
 pub(crate) mod compatibility;
 pub(crate) mod hosted_ci;
 pub(crate) mod local_mac;
@@ -1520,6 +1521,7 @@ struct CaptureAnchors {
     supervisor_sha256: Option<String>,
     accepted_sha256: Option<String>,
     phone_launch: Option<PhoneLaunchAnchors>,
+    owner_stages: Option<capture_owner::Anchors>,
 }
 
 #[derive(Serialize)]
@@ -1534,6 +1536,8 @@ struct CaptureInspection {
     native_terminal_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     phone_listener_observed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_observation: Option<capture_owner::Observation>,
 }
 
 fn authenticated_fragment_dispatch(event: &serde_json::Value, generation: &str) -> bool {
@@ -1706,17 +1710,26 @@ fn inspect_capture(
         generation,
         &request,
     )?;
+    let owner_observation = anchors
+        .owner_stages
+        .as_ref()
+        .map(|pins| capture_owner::review(capture, generation, &anchors.request_sha256, pins))
+        .transpose()?;
+    let owner_drained = owner_observation
+        .as_ref()
+        .is_some_and(|observed| observed.quiescent_qpc_ns.is_some());
 
     let mut result = CaptureInspection {
         generation: generation.into(),
         request_sha256: anchors.request_sha256.clone(),
         supervisor_verified: false,
-        local_job_empty: None,
+        local_job_empty: owner_drained.then_some(true),
         protected_work_started: None,
         full_run_started: None,
         protected_cuda_spawn_observed: None,
         native_terminal_verified: false,
         phone_listener_observed_ms,
+        owner_observation,
     };
     let Some(supervisor_pin) = &anchors.supervisor_sha256 else {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
@@ -1742,6 +1755,16 @@ fn inspect_capture(
         ));
     }
     let observed = &supervisor["observation"];
+    if result.owner_observation.as_ref().is_some_and(|owner| {
+        observed["success"]
+            .as_bool()
+            .is_some_and(|success| owner.exit_success != success)
+            || (owner_drained && observed["job_empty"] == false)
+    }) {
+        return Err(invalid(
+            "native owner milestones contradict the supervisor outcome",
+        ));
+    }
     result.supervisor_verified = true;
     let stream = |name, witness: &serde_json::Value| -> io::Result<Vec<u8>> {
         let raw =
@@ -1991,6 +2014,7 @@ mod tests {
             supervisor_sha256: None,
             accepted_sha256: None,
             phone_launch: None,
+            owner_stages: None,
         };
         assert!(
             inspect_capture(&capture, &anchors, None)?
@@ -2053,6 +2077,7 @@ mod tests {
             protected_cuda_spawn_observed: None,
             native_terminal_verified: false,
             phone_listener_observed_ms: None,
+            owner_observation: None,
         };
         result.record_dispatch(&[intent.as_slice(), stale.as_slice()].concat(), true, true);
         assert_eq!(result.full_run_started, None);
@@ -2079,6 +2104,7 @@ mod tests {
             supervisor_sha256: Some(sha256(&supervisor).to_string()),
             accepted_sha256: None,
             phone_launch: None,
+            owner_stages: None,
         };
         let observed = inspect_capture(&capture, &anchors, None)?;
         assert_eq!(observed.protected_work_started, Some(true));
@@ -2136,6 +2162,7 @@ mod tests {
                     supervisor_sha256: Some(sha256(&supervisor).to_string()),
                     accepted_sha256: None,
                     phone_launch: None,
+                    owner_stages: None,
                 },
                 None,
             )
@@ -2182,6 +2209,7 @@ mod tests {
                 issued_sha256: sha256(&sources.issued).to_string(),
                 listener_sha256: sha256(&sources.listener).to_string(),
             }),
+            owner_stages: None,
         };
         create(phone_launch::ISSUED, &sources.issued)?;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
@@ -2191,6 +2219,76 @@ mod tests {
         assert_eq!(report.full_run_started, None);
         assert!(!report.native_terminal_verified);
         anchors.phone_launch = None;
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn owner_drain_survives_an_unconfirmed_supervisor_without_inventing_release() -> io::Result<()>
+    {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let capture = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let request = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested",
+            "binding":{"generation":"1","selection":Selection::ScoreShort},
+        }))?;
+        capture
+            .create("LAUNCH-REQUEST.json", &request)
+            .map_err(io::Error::other)?;
+        let supervisor = serde_json::to_vec(&json!({
+            "event":"protected_supervisor_observation", "generation":"1",
+            "observation":{"job_empty":null, "success":null},
+        }))?;
+        capture
+            .create("SUPERVISOR.json", &supervisor)
+            .map_err(io::Error::other)?;
+        let request_pin = sha256(&request).to_string();
+        let milestone =
+            |name, owner: Option<u64>, exit: Option<bool>, at, request| -> io::Result<String> {
+                let raw = serde_json::to_vec(&json!({
+                    "schema":1, "stage":name, "generation":"1", "root_pid":19,
+                    "request_sha256":request,
+                    "owner_generation":owner, "exit_success":exit, "qpc_ns":at,
+                }))?;
+                capture
+                    .replace(&format!("owner-{name}.json"), &raw)
+                    .map_err(io::Error::other)?;
+                Ok(sha256(&raw).to_string())
+            };
+        let mut anchors = CaptureAnchors {
+            request_sha256: request_pin.clone(),
+            supervisor_sha256: Some(sha256(&supervisor).to_string()),
+            accepted_sha256: None,
+            phone_launch: None,
+            owner_stages: Some(capture_owner::Anchors {
+                terminal_sha256: milestone("terminal", None, Some(false), "200", &request_pin)?,
+                quiescent_sha256: Some(milestone("quiescent", None, None, "250", &request_pin)?),
+                settled_sha256: None,
+                release_sha256: None,
+            }),
+        };
+        let report = inspect_capture(&capture, &anchors, None)?;
+        assert_eq!(report.local_job_empty, Some(true));
+        assert!(!report.native_terminal_verified);
+        assert!(serde_json::to_value(report)?["owner_observation"]["release_qpc_ns"].is_null());
+
+        anchors.owner_stages.as_mut().unwrap().release_sha256 =
+            Some(milestone("release", Some(11), None, "300", &request_pin)?);
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
+        anchors.owner_stages.as_mut().unwrap().settled_sha256 =
+            Some(milestone("settled", Some(11), None, "275", &request_pin)?);
+        let report = serde_json::to_value(inspect_capture(&capture, &anchors, None)?)?;
+        assert_eq!(report["owner_observation"]["release_qpc_ns"], "300");
+        for (owner, at) in [(12, "300"), (11, "260")] {
+            anchors.owner_stages.as_mut().unwrap().release_sha256 =
+                Some(milestone("release", Some(owner), None, at, &request_pin)?);
+            assert!(inspect_capture(&capture, &anchors, None).is_err());
+        }
+        let other_request = "b".repeat(64);
+        anchors.owner_stages.as_mut().unwrap().release_sha256 =
+            Some(milestone("release", Some(11), None, "300", &other_request)?);
         assert!(inspect_capture(&capture, &anchors, None).is_err());
         Ok(())
     }
@@ -2273,6 +2371,7 @@ mod tests {
             supervisor_sha256: Some(sha256(&supervisor).to_string()),
             accepted_sha256: Some(sha256(&raw).to_string()),
             phone_launch: None,
+            owner_stages: None,
         };
         let observed = inspect_capture(&capture, &anchors, Some(&raw))?;
         assert_eq!(observed.full_run_started, Some(false));
