@@ -571,6 +571,20 @@ previous journal bytes, then persists a successful transition with AtomicFile.
 The 262,144-byte QA ceiling shares the ordinary daily debit. An unknown
 meter retains the full reserved charge.
 
+```text
+kvalah-desktop --memory-verify-android-quota <session-outcome.json> <independent-anchors.json>
+```
+
+The Android service retains the original and read-back ledger bytes for the
+reservation and settlement. The start record must persist before launching
+the listener. The offline verifier replays the same Rust account transitions,
+including a day change with a live reservation. Its anchors pin the raw
+outcome digest and quota class. The optional `wire` anchors identify the
+enrolled signer, transfer run, grant subject and reservation. With those
+anchors the verifier checks the separately signed transport receipt. A
+missing settlement stays unresolved, and a committed charge with an unknown
+meter retains its full reservation.
+
 The campaign wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with

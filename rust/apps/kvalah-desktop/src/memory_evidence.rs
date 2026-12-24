@@ -1102,7 +1102,7 @@ pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     Ok(())
 }
 
-pub(crate) fn wire_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+pub(crate) fn wire_cli(quota: bool, mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(outcome), Some(expected)) = (args.next(), args.next()) else {
         return Err(io::Error::other(
             "expected Android wire outcome and independently pinned anchors",
@@ -1111,10 +1111,20 @@ pub(crate) fn wire_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<(
     if args.next().is_some() {
         return Err(io::Error::other("unexpected Android outcome argument"));
     }
-    let outcome = serde_json::from_slice(&read_member(Path::new(&outcome), 32 * 1024)?)?;
-    let expected = serde_json::from_slice(&read_member(Path::new(&expected), 16 * 1024)?)?;
-    let report = kvalah_memory_lab::android_wire::verify(&outcome, &expected)?;
-    serde_json::to_writer_pretty(&mut io::stdout().lock(), &report)?;
+    let outcome = read_member(Path::new(&outcome), 32 * 1024)?;
+    let expected = read_member(Path::new(&expected), 16 * 1024)?;
+    let mut stdout = io::stdout().lock();
+    if quota {
+        let expected = serde_json::from_slice(&expected)?;
+        let report = kvalah_memory_lab::verify_android_quota(&outcome, &expected)?;
+        serde_json::to_writer_pretty(&mut stdout, &report)?;
+    } else {
+        let outcome = serde_json::from_slice(&outcome)?;
+        let expected = serde_json::from_slice(&expected)?;
+        let report = kvalah_memory_lab::android_wire::verify(&outcome, &expected)?;
+        serde_json::to_writer_pretty(&mut stdout, &report)?;
+    }
+    drop(stdout);
     println!();
     Ok(())
 }

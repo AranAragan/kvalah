@@ -1,5 +1,6 @@
 //! Android daily traffic account. The application supplies its local date
 //! and retains ownership of the atomic profile journal.
+use crate::{android_wire, hash, hex, pilot_score::parse_unique_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -31,6 +32,18 @@ enum Failure {
 type Result<T> = std::result::Result<T, Failure>;
 
 impl Account {
+    fn from_raw_snapshot(snapshot: Option<&str>) -> Result<Self> {
+        let raw = snapshot
+            .map(|text| {
+                if text.len() > 1024 {
+                    return Err(Failure::TrafficBudget);
+                }
+                parse_unique_json(text.as_bytes()).map_err(|_| Failure::TrafficBudget)
+            })
+            .transpose()?;
+        Self::from_snapshot(raw)
+    }
+
     fn from_snapshot(snapshot: Option<Value>) -> Result<Self> {
         let Some(mut raw) = snapshot else {
             return Ok(Self::default());
@@ -215,19 +228,8 @@ pub(super) fn command() -> io::Result<()> {
             "Android quota request exceeds its bound",
         ));
     }
-    let request: Request = serde_json::from_value(crate::pilot_score::parse_unique_json(&raw)?)?;
-    let ledger = request
-        .ledger_json
-        .as_ref()
-        .map(|text| {
-            if text.len() > 1024 {
-                return Err(Failure::TrafficBudget);
-            }
-            crate::pilot_score::parse_unique_json(text.as_bytes())
-                .map_err(|_| Failure::TrafficBudget)
-        })
-        .transpose()
-        .and_then(Account::from_snapshot);
+    let request: Request = serde_json::from_value(parse_unique_json(&raw)?)?;
+    let ledger = Account::from_raw_snapshot(request.ledger_json.as_deref());
     let before = ledger.as_ref().ok().copied();
     let response = ledger
         .and_then(|state| evaluate(state, request))
@@ -240,6 +242,152 @@ pub(super) fn command() -> io::Result<()> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &report)?;
     output.write_all(b"\n")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaAnchors {
+    outcome_sha256: String,
+    qa: bool,
+    wire: Option<android_wire::Expected>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Persisted {
+    day: i64,
+    started_ms: u64,
+    durable_ms: u64,
+    before: Option<String>,
+    after: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Primary {
+    schema: u8,
+    qa: bool,
+    requested_bytes: i64,
+    reserve_wall_ms: i64,
+    reserve: Persisted,
+    settlement: Persisted,
+}
+
+#[derive(Serialize)]
+pub struct QuotaReview {
+    outcome_sha256: String,
+    qa_limit_bytes: i64,
+    reservation_day: i64,
+    settlement_day: i64,
+    reserved_bytes: i64,
+    recorded_wire_bytes: Option<i64>,
+    charged_bytes: i64,
+    returned_bytes: i64,
+    daily_remaining_bytes: i64,
+    qa_remaining_bytes: i64,
+    transport: Option<android_wire::WireOutcome>,
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn decode_snapshot(raw: Option<&str>) -> io::Result<Account> {
+    Account::from_raw_snapshot(raw).map_err(|_| invalid("invalid primary Android quota snapshot"))
+}
+
+/// Replays the original AtomicFile bytes under the exact transaction rules.
+/// A transport claim is present only with independent anchors and a verified wire receipt.
+pub fn verify_quota(outcome: &[u8], expected: &QuotaAnchors) -> io::Result<QuotaReview> {
+    let digest = hex(&hash(outcome));
+    if outcome.len() > 8192 || digest != expected.outcome_sha256 {
+        return Err(invalid("Android outcome differs from the external digest"));
+    }
+    let outcome = parse_unique_json(outcome)?;
+    let event = outcome["event"].as_str();
+    if !matches!(event, Some("terminal" | "stopped"))
+        || (event == Some("terminal") && outcome["exit"].as_i64() != Some(0))
+    {
+        return Err(invalid("Android quota has no terminal settlement"));
+    }
+    let primary: Primary = serde_json::from_value(outcome["quota_primary"].clone())
+        .map_err(|_| invalid("Android quota requires both primary journal transitions"))?;
+    let (reserve, settlement) = (&primary.reserve, &primary.settlement);
+    let ordered = outcome["started_ms"]
+        .as_u64()
+        .zip(outcome["elapsed_realtime_ms"].as_u64());
+    if primary.schema != 1
+        || primary.qa != expected.qa
+        || !ordered.is_some_and(|(started, terminal)| {
+            started <= reserve.started_ms
+                && reserve.started_ms <= reserve.durable_ms
+                && reserve.durable_ms <= settlement.started_ms
+                && settlement.started_ms <= settlement.durable_ms
+                && settlement.durable_ms <= terminal
+        })
+        || settlement.before.as_deref() != Some(reserve.after.as_str())
+    {
+        return Err(invalid(
+            "Android quota mode, chronology or journal continuity differs",
+        ));
+    }
+
+    let mut state = decode_snapshot(reserve.before.as_deref())?;
+    let amount = state
+        .reserve(
+            reserve.day,
+            primary.reserve_wall_ms,
+            primary.qa,
+            primary.requested_bytes,
+        )
+        .map_err(|_| invalid("Android reservation fails the original quota calculation"))?;
+    if state != decode_snapshot(Some(&reserve.after))?
+        || outcome["wire_reserved"].as_i64() != Some(amount)
+    {
+        return Err(invalid("Android persisted reservation differs"));
+    }
+    let measured = match outcome.get("wire_measured") {
+        Some(Value::Null) if event == Some("stopped") => None,
+        Some(raw) => Some(
+            raw.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid("invalid Android wire measurement"))?,
+        ),
+        None => return Err(invalid("Android wire measurement is missing")),
+    };
+    state
+        .finish(settlement.day, amount, measured.unwrap_or(-1), primary.qa)
+        .map_err(|_| invalid("Android settlement fails the original quota calculation"))?;
+    if state != decode_snapshot(Some(&settlement.after))? {
+        return Err(invalid("Android persisted settlement differs"));
+    }
+    let transport = expected
+        .wire
+        .as_ref()
+        .map(|anchors| android_wire::verify(&outcome, anchors))
+        .transpose()
+        .map_err(|_| invalid("Android signed wire receipt differs from the quota outcome"))?;
+    if transport.as_ref().is_some_and(|wire| {
+        i64::try_from(wire.row.started_at_ms).map_or(true, |at| at < primary.reserve_wall_ms)
+    }) {
+        return Err(invalid(
+            "Android wire receipt predates its quota reservation",
+        ));
+    }
+    let charged = measured.unwrap_or(amount);
+    Ok(QuotaReview {
+        outcome_sha256: digest,
+        qa_limit_bytes: QA_BYTES,
+        reservation_day: reserve.day,
+        settlement_day: settlement.day,
+        reserved_bytes: amount,
+        recorded_wire_bytes: measured,
+        charged_bytes: charged,
+        returned_bytes: amount - charged,
+        daily_remaining_bytes: DAILY_BYTES - state.used,
+        qa_remaining_bytes: QA_BYTES - state.qa_used,
+        transport,
+    })
 }
 
 #[cfg(test)]
@@ -304,5 +452,148 @@ mod tests {
             Account::from_snapshot(Some(rejected)),
             Err(Failure::TrafficBudget)
         );
+    }
+
+    fn primary_outcome(measured: Option<i64>) -> io::Result<Value> {
+        let first = 20_808;
+        let finished = first + 1;
+        let wall = 1_750_000_000_000_i64;
+        let mut state = Account::default();
+        assert_eq!(state.reserve(first, wall, true, 0), Ok(QA_BYTES));
+        let held = serde_json::to_string(&state)?;
+        assert_eq!(
+            state.finish(finished, QA_BYTES, measured.unwrap_or(-1), true),
+            Ok(())
+        );
+        let settled = serde_json::to_string(&state)?;
+        Ok(json!({
+            "event":"stopped", "exit":1, "started_ms":90, "elapsed_realtime_ms":500,
+            "wire_reserved":QA_BYTES, "wire_measured":measured,
+            "quota_primary":{
+                "schema":1, "qa":true, "reserve_wall_ms":wall, "requested_bytes":0,
+                "reserve":{"day":first,"started_ms":100,"durable_ms":120,"before":null,"after":held},
+                "settlement":{"day":finished,"started_ms":400,"durable_ms":420,"before":held,"after":settled}
+            }
+        }))
+    }
+
+    fn pinned_outcome(value: &Value) -> io::Result<(Vec<u8>, QuotaAnchors)> {
+        let bytes = serde_json::to_vec(value)?;
+        let anchors = QuotaAnchors {
+            outcome_sha256: hex(&hash(&bytes)),
+            qa: true,
+            wire: None,
+        };
+        Ok((bytes, anchors))
+    }
+
+    #[test]
+    fn quota_replays_both_atomic_writes_and_keeps_transport_provenance_separate() -> io::Result<()>
+    {
+        for measured in [Some(0), Some(19), None] {
+            let (original, mut anchors) = pinned_outcome(&primary_outcome(measured)?)?;
+            let report = verify_quota(&original, &anchors)?;
+            assert_eq!(report.charged_bytes, measured.unwrap_or(QA_BYTES));
+            assert_eq!(report.returned_bytes, QA_BYTES - report.charged_bytes);
+            assert_eq!(report.settlement_day, report.reservation_day + 1);
+            assert_eq!(report.qa_remaining_bytes, QA_BYTES - report.charged_bytes);
+            assert!(report.transport.is_none());
+            anchors.wire = Some(android_wire::Expected {
+                run: "1".repeat(16),
+                pin: "a".repeat(64),
+                subject: "b".repeat(64),
+                reservation: QA_BYTES as u64,
+            });
+            assert!(verify_quota(&original, &anchors).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quota_rejects_a_rehashed_state_change_a_gap_and_a_missing_settlement() -> io::Result<()> {
+        let original = primary_outcome(Some(19))?;
+        let (_, pin) = pinned_outcome(&original)?;
+        let mut changed = original.clone();
+        changed["wire_measured"] = json!(0);
+        let (bytes, recomputed) = pinned_outcome(&changed)?;
+        assert!(verify_quota(&bytes, &pin).is_err());
+        assert!(verify_quota(&bytes, &recomputed).is_err());
+        for (field, replacement) in [
+            ("day", json!(1)),
+            ("started_ms", json!(119)),
+            ("before", json!("{}")),
+            ("after", Value::Null),
+        ] {
+            let mut changed = original.clone();
+            changed["quota_primary"]["settlement"][field] = replacement;
+            let (bytes, pin) = pinned_outcome(&changed)?;
+            assert!(verify_quota(&bytes, &pin).is_err(), "accepted {field}");
+        }
+        let mut partial = original;
+        partial["quota_primary"]["settlement"] = Value::Null;
+        let (bytes, pin) = pinned_outcome(&partial)?;
+        assert!(verify_quota(&bytes, &pin).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn quota_binds_a_signed_wire_receipt_to_the_pinned_run_and_reservation() -> io::Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use ring::{
+            rand::SystemRandom,
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+        };
+
+        let rng = SystemRandom::new();
+        let scheme = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let key = EcdsaKeyPair::generate_pkcs8(scheme, &rng)
+            .map_err(|_| invalid("test key generation failed"))?;
+        let signer = EcdsaKeyPair::from_pkcs8(scheme, key.as_ref(), &rng)
+            .map_err(|_| invalid("test signing key rejected"))?;
+        let leaf = crate::identity::certificate(&signer)?;
+        let run = "1".repeat(16);
+        let subject = "b".repeat(64);
+        let mut outcome = primary_outcome(Some(19))?;
+        outcome["run"] = json!(run);
+        let started = outcome["quota_primary"]["reserve_wall_ms"]
+            .as_u64()
+            .unwrap();
+        let mut trace = json!({
+            "schema":1,"run":run,"subject":subject,"pid":315,
+            "started_at_ms":started + 1,"finished_elapsed_ms":73,
+            "stages":[["tls_identity",1],["tls_server_config",2],["bind",3],["listening",4],
+                      ["tcp_connected",7],["tls_authenticated",10],["exporter_bound",12]],
+            "rejected_sources":0,"reservation":QA_BYTES,"tls_rx":11,"tls_tx":8,
+            "ok":false,"error":{"kind":"TimedOut","os_error":null}
+        });
+        let seal = |trace: &Value| -> io::Result<Value> {
+            let body = serde_json::to_vec(trace)?;
+            let message = [crate::campaign_readiness::ANDROID_WIRE_TRACE, &body].concat();
+            let signature = signer
+                .sign(&rng, &message)
+                .map_err(|_| invalid("test signature failed"))?;
+            Ok(
+                json!({"leaf":STANDARD.encode(&leaf),"payload":STANDARD.encode(&body),
+                "signature":STANDARD.encode(signature.as_ref())}),
+            )
+        };
+        outcome["native_wire_receipt"] = seal(&trace)?;
+        let (raw, mut pin) = pinned_outcome(&outcome)?;
+        pin.wire = Some(android_wire::Expected {
+            run,
+            pin: hex(&hash(&leaf)),
+            subject,
+            reservation: QA_BYTES as u64,
+        });
+        assert!(verify_quota(&raw, &pin)?.transport.unwrap().authenticated);
+        trace["started_at_ms"] = json!(started - 1);
+        outcome["native_wire_receipt"] = seal(&trace)?;
+        let (changed, _) = pinned_outcome(&outcome)?;
+        pin.outcome_sha256 = hex(&hash(&changed));
+        assert_eq!(
+            verify_quota(&changed, &pin).err().unwrap().to_string(),
+            "Android wire receipt predates its quota reservation"
+        );
+        Ok(())
     }
 }

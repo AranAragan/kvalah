@@ -259,8 +259,8 @@ async fn main() -> io::Result<()> {
         return memory_evidence::local_mac::inspect(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
-    if first == "--memory-verify-android-wire" {
-        return memory_evidence::wire_cli(args);
+    if first == "--memory-verify-android-wire" || first == "--memory-verify-android-quota" {
+        return memory_evidence::wire_cli(first == "--memory-verify-android-quota", args);
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-verify-cuda-denials" {

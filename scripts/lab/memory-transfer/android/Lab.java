@@ -620,10 +620,48 @@ public final class Lab extends Activity {
     // Android owns the AtomicFile lifecycle. The packaged Rust binary evaluates
     // each transition from the exact persisted bytes.
     private static final class TrafficBudget {
+        private static final class Evaluation {
+            final JSONObject reply;
+            final String original;
+            final long day;
+            final long started;
+
+            Evaluation(JSONObject reply, String original, long day, long started) {
+                this.reply = reply;
+                this.original = original;
+                this.day = day;
+                this.started = started;
+            }
+        }
+
+        private static final class Persisted {
+            final Evaluation evaluation;
+            final String snapshot;
+            final long time;
+
+            Persisted(Evaluation evaluation, String snapshot) {
+                this.evaluation = evaluation;
+                this.snapshot = snapshot;
+                time = SystemClock.elapsedRealtime();
+            }
+
+            JSONObject evidence() throws Exception {
+                return new JSONObject().put("day", evaluation.day)
+                        .put("started_ms", evaluation.started).put("durable_ms", time)
+                        .put("before", evaluation.original == null ? JSONObject.NULL : evaluation.original)
+                        .put("after", snapshot);
+            }
+        }
+
         private final Context context;
         private final AtomicFile journal;
         private JSONObject account;
         private long qaLimit;
+        private Persisted reserved;
+        private Persisted settled;
+        private long reservationWallMs;
+        private long requestedBytes;
+        private boolean qaReservation;
 
         TrafficBudget(Context context) {
             this.context = context;
@@ -639,11 +677,13 @@ public final class Lab extends Activity {
             }
         }
 
-        private JSONObject exchange(JSONObject operation, String expected) throws Exception {
+        private Evaluation exchange(JSONObject operation, String expected) throws Exception {
+            long measuredAt = SystemClock.elapsedRealtime();
             String stored = load();
+            long day = LocalDate.now().toEpochDay();
             byte[] request = new JSONObject()
                     .put("ledger_json",stored == null ? JSONObject.NULL : stored)
-                    .put("day",LocalDate.now().toEpochDay()).put("operation",operation)
+                    .put("day",day).put("operation",operation)
                     .toString().getBytes(StandardCharsets.UTF_8);
             Process calculator = child(context,"android-quota-account");
             try {
@@ -659,7 +699,7 @@ public final class Lab extends Activity {
                 if (qaLimit <= 0) throw new IOException("traffic_budget");
                 if ("reserved".equals(expected)) account = reply.optJSONObject("before");
                 String result = reply.getString("result");
-                if (result.equals(expected)) return reply;
+                if (result.equals(expected)) return new Evaluation(reply,stored,day,measuredAt);
                 if ("denied".equals(result) && "traffic_quota".equals(reply.optString("error"))) {
                     throw new IOException("traffic_quota");
                 }
@@ -672,16 +712,18 @@ public final class Lab extends Activity {
             }
         }
 
-        private void commit(JSONObject next) throws Exception {
+        private String commit(JSONObject next) throws Exception {
             byte[] raw = next.toString().getBytes(StandardCharsets.UTF_8);
             FileOutputStream output = journal.startWrite();
             try {
                 output.write(raw);
                 journal.finishWrite(output);
-                if (!java.util.Arrays.equals(journal.readFully(),raw)) {
+                byte[] persisted = journal.readFully();
+                if (!java.util.Arrays.equals(persisted,raw)) {
                     throw new IOException("traffic_budget");
                 }
                 account = next;
+                return new String(persisted, StandardCharsets.UTF_8);
             } catch (Exception failed) {
                 journal.failWrite(output);
                 throw failed;
@@ -694,21 +736,33 @@ public final class Lab extends Activity {
 
         long available() throws Exception {
             return exchange(new JSONObject().put("kind","available")
-                    .put("now_ms",System.currentTimeMillis()),"available").getLong("bytes");
+                    .put("now_ms",System.currentTimeMillis()),"available").reply.getLong("bytes");
         }
 
         long reserve(boolean qa, long exact) throws Exception {
-            JSONObject reply = exchange(new JSONObject().put("kind","reserve")
-                    .put("now_ms",System.currentTimeMillis()).put("qa",qa).put("exact",exact),"reserved");
-            long bytes = reply.getLong("bytes");
-            commit(reply.getJSONObject("ledger"));
+            long now = System.currentTimeMillis();
+            Evaluation outcome = exchange(new JSONObject().put("kind","reserve")
+                    .put("now_ms",now).put("qa",qa).put("exact",exact),"reserved");
+            long bytes = outcome.reply.getLong("bytes");
+            reserved = new Persisted(outcome,commit(outcome.reply.getJSONObject("ledger")));
+            reservationWallMs = now;
+            requestedBytes = exact;
+            qaReservation = qa;
             return bytes;
         }
 
         void finish(long reservation, long measured, boolean qa) throws Exception {
-            JSONObject reply = exchange(new JSONObject().put("kind","finish")
+            Evaluation outcome = exchange(new JSONObject().put("kind","finish")
                     .put("reservation",reservation).put("measured",measured).put("qa",qa),"finished");
-            commit(reply.getJSONObject("ledger"));
+            settled = new Persisted(outcome,commit(outcome.reply.getJSONObject("ledger")));
+        }
+
+        JSONObject primaryEvidence() throws Exception {
+            if (reserved == null) return null;
+            return new JSONObject().put("schema",1).put("qa",qaReservation)
+                    .put("requested_bytes",requestedBytes).put("reserve_wall_ms",reservationWallMs)
+                    .put("reserve",reserved.evidence())
+                    .put("settlement",settled == null ? JSONObject.NULL : settled.evidence());
         }
 
         JSONObject qaReceipt(String event, String reason, long reservation, long measured) throws Exception {
@@ -867,7 +921,7 @@ public final class Lab extends Activity {
         }
 
         // A single atomic record contains counters and stop reasons only.
-        private void record(String event, int exit) {
+        private boolean record(String event, int exit) {
             AtomicFile journal = new AtomicFile(new File(store(this), "session-outcome.json"));
             FileOutputStream out = null;
             try {
@@ -885,15 +939,23 @@ public final class Lab extends Activity {
                 JSONObject quota = qa && traffic != null
                         ? traffic.qaReceipt(event, stopReason, reservation, duplicateWire ? -1 : wireBytes) : null;
                 if (quota != null) row.put("quota", quota);
+                JSONObject primary = traffic == null ? null : traffic.primaryEvidence();
+                if (primary != null) row.put("quota_primary", primary);
                 byte[] bytes = row.toString().getBytes(StandardCharsets.UTF_8);
                 if (bytes.length > OUTCOME_LIMIT) throw new IOException("session_outcome_bound");
                 out = journal.startWrite();
                 out.write(bytes);
                 journal.finishWrite(out);
+                out = null;
+                if (!java.util.Arrays.equals(journal.readFully(),bytes)) {
+                    throw new IOException("session_outcome_readback");
+                }
                 if (quota != null) quotaStatus = quota.toString();
+                return true;
             } catch (Exception failed) {
                 if (out != null) journal.failWrite(out);
                 android.util.Log.w("KvalahMT01", "Could not persist session outcome");
+                return false;
             }
         }
 
@@ -1155,8 +1217,12 @@ public final class Lab extends Activity {
                         allowed(false);
                         if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                         reservation = traffic.reserve(false,campaignWire);
+                        if (!record("started",-1)) {
+                            wireBytes = 0;
+                            requestStop("session_start_evidence");
+                            return;
+                        }
                         transferStarted = true;
-                        record("started",-1);
                         new Thread(this::runTransfer,"mt013-transfer").start();
                     } catch (Exception refused) {
                         requestStop("campaign_start_admission");
@@ -1187,9 +1253,12 @@ public final class Lab extends Activity {
             }
             boolean clean = exit == 0 && !closing && nativeTerminal && wireBytes >= 0
                     && !duplicateWire && stopReason.isEmpty();
+            if (!record(clean ? "terminal" : "stopped", exit)) {
+                clean = false;
+                stopReason = "session_outcome_evidence";
+            }
             status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
                     + (stopReason.isEmpty() ? "" : " · " + stopReason);
-            record(clean ? "terminal" : "stopped", exit);
             if (!clean || usbPurpose != UsbPurpose.SERIES || (series.shortUsed && series.campaigns == 16)) series.revoke();
             if (shortRead) new AtomicFile(new File(store(this),shortGrantName())).delete();
             readiness = null;
@@ -1304,7 +1373,10 @@ public final class Lab extends Activity {
                 }
                 running = true;
                 status = measured + "\n" + last;
-                record("started", -1);
+                if (!record("started",-1)) {
+                    wireBytes = 0;
+                    throw new IOException("session_start_evidence");
+                }
                 new Thread(this::runTransfer, "mt01-transfer").start();
                 watchdog.post(pulse);
             } catch (IOException blocked) {

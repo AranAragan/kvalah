@@ -4,6 +4,7 @@
 mod android_campaign;
 pub mod android_control;
 mod android_quota;
+pub use android_quota::{QuotaAnchors, QuotaReview, verify_quota as verify_android_quota};
 pub mod android_wire;
 pub mod attempt_evidence;
 pub mod attempt_outcome;
