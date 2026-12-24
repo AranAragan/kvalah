@@ -219,6 +219,10 @@ the sender to hold the system DUMP permission. The APK requests no such permissi
    and sends the signed proof directly over authorized USB. Android verifies
    scope, generation, read grant, expiry and replay state before opening its
    listener. Desktop confirms the exact listener without connecting to it.
+   `CAMPAIGN-PHONE-START-ISSUED.json` records the one-time submission before
+   it goes over USB. `CAMPAIGN-PHONE-LISTENER.json` is written only after a
+   timely listener observation. Submission and confirmation use the same
+   deadline. If the response arrives late, use status and recovery for that run.
    The protected runner rechecks readiness before starting on MSI.
 4. Use `--memory-campaign-phone-status` after a lost response. A saved outcome
    is returned for the same run and the native trace is checked against the

@@ -108,10 +108,7 @@ fn adb_query(
     selector: &[&str],
     args: &[&str],
 ) -> io::Result<String> {
-    ensure(
-        Instant::now() < deadline,
-        "S21 management observation expired",
-    )?;
+    current_adb_reply(Instant::now(), deadline)?;
     let mut cmd = Command::new(&enrolled.adb);
     cmd.args(["-H", "127.0.0.1", "-P", "5037"])
         .args(selector)
@@ -134,17 +131,23 @@ fn adb_query(
     let wait = (|| {
         loop {
             if let Some(status) = child.try_wait()? {
+                let observed = Instant::now();
                 child.drain_after_exit(Duration::from_millis(500))?;
+                current_adb_reply(observed, deadline)?;
                 return ensure(status.success(), "S21 management query refused");
             }
             if Instant::now() >= deadline {
                 child.terminate()?;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "S21 management deadline",
+                    "S21 management observation expired",
                 ));
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20)),
+            );
         }
     })();
     drop(child);
@@ -155,7 +158,19 @@ fn adb_query(
         body.len() as u64 <= MAX_OUTPUT,
         "S21 management observation exceeds its bound",
     )?;
-    String::from_utf8(body).map_err(io::Error::other)
+    let response = String::from_utf8(body).map_err(io::Error::other)?;
+    current_adb_reply(Instant::now(), deadline)?;
+    Ok(response)
+}
+
+fn current_adb_reply(observed: Instant, deadline: Instant) -> io::Result<()> {
+    if observed >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "S21 management observation expired",
+        ));
+    }
+    Ok(())
 }
 
 fn enrollment(authority: &Directory) -> io::Result<Enrollment> {
@@ -438,7 +453,7 @@ impl PreparedPhone {
         raw: &[u8],
         expected: &UiMobileStart,
         coordinator: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<Instant> {
         let wall = super::full_gate::now_ms()?;
         let checked = campaign_readiness::ui_mobile_start(raw, coordinator, wall)?;
         ensure(
@@ -447,7 +462,7 @@ impl PreparedPhone {
                 && checked.read_grant == expected.read_grant,
             "S21 UI start proof does not match the fresh protected scope",
         )?;
-        self.submit_start("start-ui", raw, checked.fresh_until_ms)
+        self.submit_start("start-ui", raw, checked.issued_ms, checked.fresh_until_ms)
     }
 
     pub(super) fn start_campaign(
@@ -455,7 +470,7 @@ impl PreparedPhone {
         raw: &[u8],
         expected: &MobileStart,
         coordinator: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<Instant> {
         let checked =
             campaign_readiness::mobile_start(raw, coordinator, super::full_gate::now_ms()?)?;
         ensure(
@@ -467,41 +482,55 @@ impl PreparedPhone {
                 && checked.expires_ms == expected.expires_ms,
             "S21 campaign start proof does not match the fresh protected scope",
         )?;
-        self.submit_start("start", raw, checked.fresh_until_ms)
+        self.submit_start("start", raw, checked.issued_ms, checked.fresh_until_ms)
     }
 
     fn submit_start(
         &self,
         operation: &'static str,
         raw: &[u8],
+        issued_ms: u64,
         fresh_until_ms: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<Instant> {
         let now = Instant::now();
+        let wall = super::full_gate::now_ms()?;
         let remaining = fresh_until_ms
-            .checked_sub(super::full_gate::now_ms()?)
+            .checked_sub(wall)
+            .filter(|_| issued_ms <= wall)
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "S21 start proof expired"))?;
+        let deadline = self.deadline.min(now + Duration::from_millis(remaining));
         ensure(raw.len() <= 8192, "S21 start proof exceeds its bound")?;
         let token = URL_SAFE_NO_PAD.encode(raw);
         let reply = usb_command(
             &self.enrolled,
-            self.deadline.min(now + Duration::from_millis(remaining)),
+            deadline,
             operation,
             &self.run,
             &["--es", "mt013_start_b64", &token],
         )?;
-        android_control::verify_submission(&reply)
+        android_control::verify_submission(&reply)?;
+        Ok(deadline)
     }
 
-    pub(super) fn confirm_listener(&self, fresh_until_ms: u64) -> io::Result<()> {
-        let remaining = fresh_until_ms
-            .checked_sub(super::full_gate::now_ms()?)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "S21 start proof expired"))?;
-        let deadline = self
-            .deadline
-            .min(Instant::now() + Duration::from_millis(remaining));
+    pub(super) fn confirm_listener(
+        &self,
+        deadline: Instant,
+        issued_ms: u64,
+        fresh_until_ms: u64,
+    ) -> io::Result<u64> {
         while Instant::now() < deadline {
             match usb_status(&self.enrolled, deadline, &self.run)? {
-                Status::Listening => return Ok(()),
+                Status::Listening => {
+                    let observed = super::full_gate::now_ms()?;
+                    current_adb_reply(Instant::now(), deadline)?;
+                    if !(issued_ms..=fresh_until_ms).contains(&observed) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "S21 listener confirmation expired",
+                        ));
+                    }
+                    return Ok(observed);
+                }
                 Status::SignedObservation { .. } | Status::Busy => {
                     thread::sleep(Duration::from_millis(25));
                 }
@@ -731,6 +760,21 @@ mod tests {
         "  Display id 0: DisplayInfo{\"Built-in Screen\", displayId 0, ",
         "state ON, committedState ON, type INTERNAL}, DisplayMetrics{}, isValid=true\n"
     );
+
+    #[test]
+    fn an_adb_reply_observed_at_or_after_the_deadline_is_stale() -> io::Result<()> {
+        let first = Instant::now();
+        let deadline = first + Duration::from_millis(5);
+        current_adb_reply(first, deadline)?;
+        current_adb_reply(deadline - Duration::from_nanos(1), deadline)?;
+        for at in [deadline, deadline + Duration::from_nanos(1)] {
+            assert_eq!(
+                current_adb_reply(at, deadline).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn campaign_preparation_needs_series_consent_and_claims_before_submission() -> io::Result<()> {

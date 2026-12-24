@@ -411,8 +411,10 @@ pub(in super::super) fn start_phone(
         )
         .map_err(io::Error::other)?;
     check_current()?;
-    handset.start(&seal, &proof, &launch.session.identity)?;
-    handset.confirm_listener(proof.fresh_until_ms)
+    let deadline = handset.start(&seal, &proof, &launch.session.identity)?;
+    handset
+        .confirm_listener(deadline, proof.issued_ms, proof.fresh_until_ms)
+        .map(|_| ())
 }
 
 pub(in super::super) fn review(admission: &Admission, launch: &WindowLaunch<'_>) -> io::Result<()> {

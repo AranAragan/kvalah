@@ -520,37 +520,56 @@ pub(in super::super) fn start_phone(
     let seal = campaign_readiness::issue_mobile_start(&proof, &session.identity)?;
     let transition = claim()?;
     let submission = Instant::now();
-    submit_phone_once(
+    let issued = serde_json::to_vec(&json!({
+        "schema":1,"event":"campaign_phone_start_issued","generation":session.generation.to_string(),
+        "phone_generation":proof.generation,"scope":proof.scope,"route":admission.route_pin,
+        "run":peer.fragment.run(),"approval_sha256":approval.seal_pin,
+        "readiness_sha256":lab::digest(&observations),"proof_sha256":lab::digest(&seal),
+        "evaluated_at_ms":proof.issued_ms,"fresh_until_ms":proof.fresh_until_ms,
+    }))?;
+    let deadline = submit_phone_once(
         profile,
         session.generation,
         || {
             approval.revalidate(authority)?;
             recheck_freshness(&proof, now_ms()?, verified_at.elapsed())
         },
-        || handset.start_campaign(&seal, &proof, &session.identity),
+        || {
+            profile
+                .create("CAMPAIGN-PHONE-START-ISSUED.json", &issued)
+                .map_err(io::Error::other)?;
+            handset.start_campaign(&seal, &proof, &session.identity)
+        },
     )?;
     drop(transition);
     let submitted_ms = submission.elapsed().as_millis();
-    handset.confirm_listener(proof.fresh_until_ms)?;
-    println!(
-        "{}",
-        json!({
-            "generation":session.generation.to_string(),"phone_generation":proof.generation,
-            "scope":proof.scope,"listener_confirmed":true,"proof_sha256":lab::digest(&seal),
-            "ready_check_ms":management_ms,"submit_ms":submitted_ms,
-            "submit_to_listener_ms":submission.elapsed().as_millis(),
-            "fresh_until_ms":proof.fresh_until_ms
-        })
-    );
+    let listener_observed_ms =
+        handset.confirm_listener(deadline, proof.issued_ms, proof.fresh_until_ms)?;
+    let listener = json!({
+        "schema":1,"event":"campaign_phone_listener_observed","generation":session.generation.to_string(),
+        "phone_generation":proof.generation,"scope":proof.scope,"route":admission.route_pin,
+        "run":peer.fragment.run(),"listener_confirmed":true,"proof_sha256":lab::digest(&seal),
+        "issued_record_sha256":lab::digest(&issued),"listener_observed_ms":listener_observed_ms,
+        "ready_check_ms":management_ms,"submit_ms":submitted_ms,
+        "submit_to_listener_ms":submission.elapsed().as_millis(),
+        "fresh_until_ms":proof.fresh_until_ms,
+    });
+    profile
+        .create(
+            "CAMPAIGN-PHONE-LISTENER.json",
+            &serde_json::to_vec(&listener)?,
+        )
+        .map_err(io::Error::other)?;
+    println!("{listener}");
     Ok(())
 }
 
-fn submit_phone_once(
+fn submit_phone_once<T>(
     profile: &Directory,
     generation: u64,
     current: impl FnOnce() -> io::Result<()>,
-    submit: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+    submit: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     current()?;
     profile
         .create(
@@ -702,7 +721,7 @@ mod tests {
         let sends = Cell::new(0);
         let send = || {
             sends.set(sends.get() + 1);
-            Err(io::Error::other("fixture: missing USB acknowledgement"))
+            Err::<(), _>(io::Error::other("fixture: missing USB acknowledgement"))
         };
         recheck_freshness(&proof, 1020, Duration::from_millis(20))?;
         for (wall, elapsed) in [(999, 0), (1021, 0), (1018, 21)] {
