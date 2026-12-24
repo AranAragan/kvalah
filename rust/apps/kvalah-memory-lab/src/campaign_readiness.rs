@@ -16,7 +16,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/2\0";
 const OBSERVATION: &[u8] = b"KVALAH/MT01/current-readiness/1\0";
 const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/2\0";
-const MAX_OBSERVATION_AGE_MS: u64 = 5_000;
+pub const MAX_OBSERVATION_AGE_MS: u64 = 5_000;
 const UI_MOBILE_START: &[u8] = b"KVALAH/MT013/ui-mobile-start/1\0";
 pub(crate) const ANDROID_WIRE_TRACE: &[u8] = b"KVALAH/MT013/android-wire-trace/1\0";
 pub const PROTOCOL_DOCUMENT: &str =

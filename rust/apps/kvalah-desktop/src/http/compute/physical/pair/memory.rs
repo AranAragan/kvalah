@@ -905,6 +905,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         || mode == "--memory-campaign-run"
     {
         check(!windows::attached()?)?;
+        let mut campaign_phone_launch = None;
         let binding = if protected {
             let binding = short::binding(&d, &plan, &pinning, &session)?;
             let consumed = marker_matches(&d, "consumed", &binding.generation)?;
@@ -935,9 +936,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 admission.authorize(&root, &plan, &session)?;
             }
             if campaign_command {
-                short::full_gate::require_current(
+                campaign_phone_launch = Some(short::full_gate::require_started(
                     &admission, &d, &root, &plan, &pinning, &session,
-                )?;
+                )?);
             }
             Some(binding)
         } else {
@@ -961,7 +962,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         }
         let mut capture = if capture_protected {
             let binding = binding.as_ref().ok_or_else(invalid)?;
-            let capture = short::capture::CampaignCapture::begin(&d, binding)?;
+            let capture = short::capture::CampaignCapture::begin(
+                &d,
+                binding,
+                campaign_phone_launch.as_ref(),
+            )?;
             capture.attach(&mut owned)?;
             Some(capture)
         } else {
@@ -1252,7 +1257,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             admission.authorize(&root, &plan, &session)?;
         }
         if campaign_command && !short_preflight {
-            short::full_gate::require_current(&admission, &d, &root, &plan, &pinning, &session)?;
+            short::full_gate::require_started(&admission, &d, &root, &plan, &pinning, &session)?;
         }
         if transfer_only || saved.is_none() {
             let cpu = if let Some(cpu) = ui_scorer_cpu {

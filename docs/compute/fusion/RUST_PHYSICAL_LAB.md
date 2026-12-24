@@ -514,6 +514,15 @@ observations. The service keeps the original generation, rereads local
 telemetry and available quota, and signs with the original measurement time.
 Refresh consumes no extra slot and does not open a listener.
 
+For a full campaign, the native parent and its owned launcher require the
+issued S21 start record and the listener confirmation for the same route,
+generation, approval and current readiness. The ordinary grant-proof
+inspection is available before issuing the USB command. The campaign capture
+retains the two exact records. Provide their independently recorded SHA-256
+values in the capture anchors under `phone_launch` with keys `issued_sha256`
+and `listener_sha256`. The listener observation records handset readiness.
+MSI dispatch still requires its own observed TCP or CUDA event.
+
 
 The Windows Workspace build with `mt013-ui-qa` provides the isolated
 `--mt013-ui-calibrate <new-absolute-qa-directory>` operation for before-load

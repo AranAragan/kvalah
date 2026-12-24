@@ -1,6 +1,6 @@
 //! Durable raw output for a single native campaign invocation.
 use super::receipt::Binding;
-use crate::memory_evidence::CAPTURE_DIAGNOSTICS_PREFIX;
+use crate::memory_evidence::{CAPTURE_DIAGNOSTICS_PREFIX, phone_launch};
 use kvalah_memory_lab::short_pages::Role;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
@@ -146,7 +146,11 @@ pub(in super::super) struct CampaignCapture {
 }
 
 impl CampaignCapture {
-    pub(in super::super) fn begin(profile: &Directory, binding: &Binding) -> io::Result<Self> {
+    pub(in super::super) fn begin(
+        profile: &Directory,
+        binding: &Binding,
+        phone: Option<&phone_launch::Sources>,
+    ) -> io::Result<Self> {
         let name = directory_name(&binding.generation);
         let started = Instant::now();
         let requested_at = SystemTime::now()
@@ -158,6 +162,12 @@ impl CampaignCapture {
         let dir = profile.child(&name, false).map_err(io::Error::other)?;
         let frames = dir.create_stream(FRAMES).map_err(io::Error::other)?;
         let diagnostics = dir.create_stream(DIAGNOSTICS).map_err(io::Error::other)?;
+        if let Some(phone) = phone {
+            dir.create(phone_launch::ISSUED, &phone.issued)
+                .map_err(io::Error::other)?;
+            dir.create(phone_launch::LISTENER, &phone.listener)
+                .map_err(io::Error::other)?;
+        }
         let request = serde_json::to_vec(&json!({
             "schema":1,
             "event":"protected_launch_requested",
@@ -385,13 +395,13 @@ mod tests {
             "route":pin,"desktop":pin,"input":pin,"model":pin,"memory":pin,"protocol":pin,
             "selection":"score-four","peers":{},
         }))?;
-        let mut capture = CampaignCapture::begin(&profile, &binding)?;
+        let mut capture = CampaignCapture::begin(&profile, &binding, None)?;
         let complete_line = b"captured before failure\n";
         capture.diagnostics.write_all(complete_line)?;
         capture.diagnostics.write_all(b"partial diagnostic line")?;
         let released = Err(io::Error::new(io::ErrorKind::TimedOut, "fixture only"));
         capture.record_supervisor(&released)?;
-        assert!(CampaignCapture::begin(&profile, &binding).is_err());
+        assert!(CampaignCapture::begin(&profile, &binding, None).is_err());
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(
             path.path().join("mt013-capture-51/SUPERVISOR.json"),
         )?)?;

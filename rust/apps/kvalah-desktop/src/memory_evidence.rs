@@ -4,6 +4,7 @@ pub(crate) mod compatibility;
 pub(crate) mod hosted_ci;
 pub(crate) mod local_mac;
 pub(crate) mod outcome;
+pub(crate) mod phone_launch;
 pub(crate) mod pilot_inputs;
 pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
@@ -1489,10 +1490,18 @@ pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PhoneLaunchAnchors {
+    issued_sha256: String,
+    listener_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CaptureAnchors {
     request_sha256: String,
     supervisor_sha256: Option<String>,
     accepted_sha256: Option<String>,
+    phone_launch: Option<PhoneLaunchAnchors>,
 }
 
 #[derive(Serialize)]
@@ -1505,6 +1514,8 @@ struct CaptureInspection {
     full_run_started: Option<bool>,
     protected_cuda_spawn_observed: Option<bool>,
     native_terminal_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone_listener_observed_ms: Option<u64>,
 }
 
 impl CaptureInspection {
@@ -1560,6 +1571,50 @@ impl CaptureInspection {
     }
 }
 
+fn capture_phone_observation(
+    capture: &Directory,
+    anchor: Option<&PhoneLaunchAnchors>,
+    campaign: bool,
+    generation: &str,
+    request: &serde_json::Value,
+) -> io::Result<Option<u64>> {
+    let read = |name| {
+        capture
+            .read(name, phone_launch::RECORD_LIMIT)
+            .map_err(io::Error::other)
+    };
+    match (
+        anchor,
+        read(phone_launch::ISSUED)?,
+        read(phone_launch::LISTENER)?,
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(anchor), Some(issued), Some(listener))
+            if campaign
+                && sha256(&issued).to_string() == anchor.issued_sha256
+                && sha256(&listener).to_string() == anchor.listener_sha256 =>
+        {
+            let route = request["binding"]["route"].as_str().unwrap_or_default();
+            let observed =
+                phone_launch::verify(&issued, &listener, generation, route)?.observed_ms();
+            if request["requested_unix_ms"]
+                .as_u64()
+                .is_none_or(|time| time < observed)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "S21 listener observation postdates the protected launch request",
+                ));
+            }
+            Ok(Some(observed))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected both externally anchored S21 records for the same native campaign",
+        )),
+    }
+}
+
 fn inspect_capture(
     capture: &Directory,
     anchors: &CaptureAnchors,
@@ -1599,6 +1654,14 @@ fn inspect_capture(
         ));
     }
     let indices = selection.indices();
+    let campaign = selection.is_campaign();
+    let phone_listener_observed_ms = capture_phone_observation(
+        capture,
+        anchors.phone_launch.as_ref(),
+        campaign,
+        generation,
+        &request,
+    )?;
 
     let mut result = CaptureInspection {
         generation: generation.into(),
@@ -1609,6 +1672,7 @@ fn inspect_capture(
         full_run_started: None,
         protected_cuda_spawn_observed: None,
         native_terminal_verified: false,
+        phone_listener_observed_ms,
     };
     let Some(supervisor_pin) = &anchors.supervisor_sha256 else {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
@@ -1645,7 +1709,6 @@ fn inspect_capture(
         }
         Ok(raw)
     };
-    let campaign = selection.is_campaign();
     if observed["job_empty"] != true {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
             return Err(invalid(
@@ -1881,6 +1944,7 @@ mod tests {
             request_sha256: sha256(&req).to_string(),
             supervisor_sha256: None,
             accepted_sha256: None,
+            phone_launch: None,
         };
         assert!(
             inspect_capture(&capture, &anchors, None)?
@@ -1942,6 +2006,7 @@ mod tests {
             full_run_started: None,
             protected_cuda_spawn_observed: None,
             native_terminal_verified: false,
+            phone_listener_observed_ms: None,
         };
         result.record_dispatch(&[intent.as_slice(), stale.as_slice()].concat(), true, true);
         assert_eq!(result.full_run_started, None);
@@ -1967,6 +2032,7 @@ mod tests {
             request_sha256: sha256(&req).to_string(),
             supervisor_sha256: Some(sha256(&supervisor).to_string()),
             accepted_sha256: None,
+            phone_launch: None,
         };
         let observed = inspect_capture(&capture, &anchors, None)?;
         assert_eq!(observed.protected_work_started, Some(true));
@@ -1978,6 +2044,41 @@ mod tests {
         capture
             .replace(CAPTURE_DIAGNOSTICS_PREFIX, intent)
             .map_err(io::Error::other)?;
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archived_phone_listener_is_bound_and_does_not_claim_msi_dispatch() -> io::Result<()> {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let capture = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let create = |name, raw| capture.create(name, raw).map_err(io::Error::other);
+        let route = "d".repeat(64);
+        let request = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested", "requested_unix_ms":201,
+            "binding":{"generation":"1", "selection":Selection::ScoreFour, "route":route},
+        }))?;
+        create("LAUNCH-REQUEST.json", &request)?;
+        let sources = phone_launch::test_records(&route)?;
+        let mut anchors = CaptureAnchors {
+            request_sha256: sha256(&request).to_string(),
+            supervisor_sha256: None,
+            accepted_sha256: None,
+            phone_launch: Some(PhoneLaunchAnchors {
+                issued_sha256: sha256(&sources.issued).to_string(),
+                listener_sha256: sha256(&sources.listener).to_string(),
+            }),
+        };
+        create(phone_launch::ISSUED, &sources.issued)?;
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
+        create(phone_launch::LISTENER, &sources.listener)?;
+        let report = inspect_capture(&capture, &anchors, None)?;
+        assert_eq!(report.phone_listener_observed_ms, Some(200));
+        assert_eq!(report.full_run_started, None);
+        assert!(!report.native_terminal_verified);
+        anchors.phone_launch = None;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
         Ok(())
     }
@@ -2059,6 +2160,7 @@ mod tests {
             request_sha256: sha256(&request).to_string(),
             supervisor_sha256: Some(sha256(&supervisor).to_string()),
             accepted_sha256: Some(sha256(&raw).to_string()),
+            phone_launch: None,
         };
         let observed = inspect_capture(&capture, &anchors, Some(&raw))?;
         assert_eq!(observed.full_run_started, Some(false));

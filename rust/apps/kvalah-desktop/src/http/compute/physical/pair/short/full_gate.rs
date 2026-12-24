@@ -1,6 +1,7 @@
 //! Native authority for the frozen campaign. The operator report confers no rights.
 use super::*;
 use crate::memory_evidence;
+use crate::memory_evidence::phone_launch;
 use kvalah_memory_lab::campaign_evidence::{self, Anchors, Scope, Status};
 use kvalah_memory_lab::campaign_readiness::{
     self, Device, EvidenceApproval, Grant, LocalObservation,
@@ -536,7 +537,7 @@ pub(in super::super) fn start_phone(
         },
         || {
             profile
-                .create("CAMPAIGN-PHONE-START-ISSUED.json", &issued)
+                .create(phone_launch::ISSUED, &issued)
                 .map_err(io::Error::other)?;
             handset.start_campaign(&seal, &proof, &session.identity)
         },
@@ -555,10 +556,7 @@ pub(in super::super) fn start_phone(
         "fresh_until_ms":proof.fresh_until_ms,
     });
     profile
-        .create(
-            "CAMPAIGN-PHONE-LISTENER.json",
-            &serde_json::to_vec(&listener)?,
-        )
+        .create(phone_launch::LISTENER, &serde_json::to_vec(&listener)?)
         .map_err(io::Error::other)?;
     println!("{listener}");
     Ok(())
@@ -592,6 +590,36 @@ pub(in super::super) fn require_current(
     let approved = approved(admission, profile, authority, false)?;
     let raw = read(profile, "session-readiness.json", 65536)?;
     verify_current(&bound, authority, &approved, &raw)
+}
+
+pub(in super::super) fn require_started(
+    admission: &Admission,
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+    config: &str,
+    session: &lab::Session,
+) -> io::Result<phone_launch::Sources> {
+    let bound = bind(admission, recipe, config, session, authority)?;
+    let approved = approved(admission, profile, authority, false)?;
+    let raw = read(profile, "session-readiness.json", 65536)?;
+    let started = Instant::now();
+    let proof = verify_current(&bound, authority, &approved, &raw)?;
+    let sources = phone_launch::Sources {
+        issued: read(profile, phone_launch::ISSUED, phone_launch::RECORD_LIMIT)?,
+        listener: read(profile, phone_launch::LISTENER, phone_launch::RECORD_LIMIT)?,
+    };
+    let confirmed = phone_launch::verify(
+        &sources.issued,
+        &sources.listener,
+        &bound.generation,
+        &admission.route_pin,
+    )?;
+    let peer = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
+    let now = now_ms()?;
+    confirmed.require_current(&proof, peer.fragment.run(), &approved.seal_pin, &raw, now)?;
+    recheck_freshness(&proof, now, started.elapsed())?;
+    Ok(sources)
 }
 
 /// Exposes the scope that devices must sign after host-anchored consent.
