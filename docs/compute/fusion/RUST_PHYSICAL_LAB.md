@@ -49,6 +49,13 @@ standalone Rust program. The historical and queued MT01.3 evidence both
 require all 19 original Hosted jobs. Results from the physical MacBook are
 recorded separately. [GitHub job concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
+The macOS Native job uses a 70-minute execution budget. With the previous
+60-minute budget, the assigned ARM64 runner on `fbd5390` reached the pinned
+Rust 1.89.0 success marker as GitHub canceled the job. The tested Desktop
+build was not packaged for upload. The extra execution time is scoped to
+this Native matrix row. The required commands, clean ARM64 build, artifact
+and two hosted Mac queues retain their checks.
+
 A partial Hosted rerun can carry a successful job into a new API record.
 Preserve both records and both logs. Rust credits one logical job and records
 the original execution ID and attempt only after the runner, timestamps,
