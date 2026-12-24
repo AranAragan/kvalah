@@ -109,6 +109,11 @@ pub fn issue_mobile_start(start: &MobileStart, pin: &str) -> io::Result<Vec<u8>>
     sign_payload(MOBILE_START, start, pin)
 }
 
+pub fn issue_ui_mobile_start(start: &UiMobileStart, pin: &str) -> io::Result<Vec<u8>> {
+    start.validate(wall_time_ms()?)?;
+    sign_payload(UI_MOBILE_START, start, pin)
+}
+
 pub fn mobile_start(raw: &[u8], pin: &str, now_ms: u64) -> io::Result<MobileStart> {
     let seal: Signed = serde_json::from_slice(raw)?;
     let start: MobileStart = serde_json::from_slice(&signed_payload(&seal, pin, MOBILE_START)?)?;
@@ -117,6 +122,13 @@ pub fn mobile_start(raw: &[u8], pin: &str, now_ms: u64) -> io::Result<MobileStar
 }
 
 impl MobileStart {
+    fn validate(&self, now_ms: u64) -> io::Result<()> {
+        check_start_scope(&self.scope, &self.generation, &self.read_grant)?;
+        check_start_time(self.issued_ms, self.fresh_until_ms, self.expires_ms, now_ms)
+    }
+}
+
+impl UiMobileStart {
     fn validate(&self, now_ms: u64) -> io::Result<()> {
         check_start_scope(&self.scope, &self.generation, &self.read_grant)?;
         check_start_time(self.issued_ms, self.fresh_until_ms, self.expires_ms, now_ms)
@@ -151,13 +163,7 @@ pub fn ui_mobile_start(raw: &[u8], pin: &str, now_ms: u64) -> io::Result<UiMobil
     let seal: Signed = serde_json::from_slice(raw)?;
     let start: UiMobileStart =
         serde_json::from_slice(&signed_payload(&seal, pin, UI_MOBILE_START)?)?;
-    check_start_scope(&start.scope, &start.generation, &start.read_grant)?;
-    check_start_time(
-        start.issued_ms,
-        start.fresh_until_ms,
-        start.expires_ms,
-        now_ms,
-    )?;
+    start.validate(now_ms)?;
     Ok(start)
 }
 
@@ -451,15 +457,14 @@ pub fn verify_readiness(
     verify_observations(raw, grant, devices, now_ms, scope, (issued_ms, expires_ms))
 }
 
-/// Verify the same four signed observations for the registered qualification.
-/// No campaign start proof can be produced by this entry point.
+/// Verify four signed observations and derive a proof for the registered qualification.
 pub fn verify_ui_readiness(
     raw: &[u8],
     grant: &Grant<'_>,
     candidate: &UiCandidate,
     devices: BTreeMap<Role, Device<'_>>,
     now_ms: u64,
-) -> io::Result<()> {
+) -> io::Result<UiMobileStart> {
     let scope = ui_session_scope(grant, candidate)?;
     let window = observation_window(grant, now_ms)?;
     let mut total = 0_u64;
@@ -471,7 +476,15 @@ pub fn verify_ui_readiness(
     }
     let local = devices.get(&Role::Msi).ok_or_else(bad)?;
     check(local.planned_bytes == total && local.read_grant.is_none())?;
-    verify_observations(raw, grant, devices, now_ms, scope, window).map(|_| ())
+    let verified = verify_observations(raw, grant, devices, now_ms, scope, window)?;
+    Ok(UiMobileStart {
+        scope: verified.scope,
+        generation: verified.generation,
+        read_grant: verified.read_grant,
+        expires_ms: verified.expires_ms,
+        issued_ms: verified.issued_ms,
+        fresh_until_ms: verified.fresh_until_ms,
+    })
 }
 
 fn observation_window(grant: &Grant<'_>, now_ms: u64) -> io::Result<(u64, u64)> {
@@ -972,7 +985,30 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         let good = observations(&|_| {}, None)?;
-        verify_ui_readiness(&good, &grant, &candidate, expected(), 18_000)?;
+        let qualified = verify_ui_readiness(&good, &grant, &candidate, expected(), 18_000)?;
+        assert_eq!(qualified.scope, ui_session_scope(&grant, &candidate)?);
+        assert_eq!(qualified.generation, "21");
+        assert_eq!(qualified.read_grant, pin);
+        assert_eq!(qualified.issued_ms, 18_000);
+        assert_eq!(qualified.expires_ms, 90_000);
+        assert_eq!(qualified.fresh_until_ms, 18_000);
+        let earlier_provider_expiry = observations(
+            &|row| {
+                if row.role == Role::Rog {
+                    row.expires_ms = 16_000;
+                }
+            },
+            None,
+        )?;
+        let proof = verify_ui_readiness(
+            &earlier_provider_expiry,
+            &grant,
+            &candidate,
+            expected(),
+            15_000,
+        )?;
+        assert_eq!(proof.fresh_until_ms, 15_999);
+        assert!(proof.validate(16_000).is_err());
         assert!(verify_ui_readiness(&good, &grant, &candidate, expected(), 18_001).is_err());
         assert!(verify_ui_readiness(&good, &grant, &candidate, expected(), 12_999).is_err());
 

@@ -127,7 +127,7 @@ pub(in super::super) fn review(
     });
     let raw = campaign_readiness::pack_observations([&msi?, &rog?, &mac?, &s21?])?;
     let evaluated_at_ms = full_gate::now_ms()?;
-    campaign_readiness::verify_ui_readiness(
+    let verified = campaign_readiness::verify_ui_readiness(
         &raw,
         &grant,
         &build.candidate,
@@ -139,9 +139,10 @@ pub(in super::super) fn review(
         json!({
             "schema":1,
             "kind":"mt013-ui-qualification-readiness",
-            "scope":campaign_readiness::ui_session_scope(&grant, &build.candidate)?,
+            "scope":verified.scope,
             "generation":grant.generation,
             "evaluated_at_ms": evaluated_at_ms,
+            "readiness_fresh_until_ms":verified.fresh_until_ms,
             "signed_observations_verified":Role::ALL.len(),
             "execution_permitted":false
         })
