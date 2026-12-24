@@ -15,10 +15,15 @@ PROTOCOL = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
 DONOR = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945"
 TARGET = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 IDS = [362, 425, 356, 422]
+UI_MODE = "score-ui-qualification-v1"
+UI_CATALOG = "27af7a1e1bbc8f3eb97b3e4d496eb0343f23bb387a9ab8240949e64a5a0d3a62"
 PROTECTED_INPUTS = {
     "score-short": ("2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5", [0]),
     "score-short-four": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
     "score-short-cache-v1": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
+    UI_MODE: ("db193f69e715f528569ea8ae4026a53b7e5e96a9b68ecea4386a8ff70d8cc878",
+              [7, 8, 12, 14, 15, 19, 20, 22, 23, 24, 25, 26, 27, 29, 30, 31,
+               34, 38, 39, 40, 41, 43, 45, 49, 51, 52, 53, 54, 56, 57, 59, 60]),
     "score-four": ("bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1", range(128)),
 }
 LIVE = {"score-local", "score-three", "score-phone", "score-drop", *PROTECTED_INPUTS}
@@ -42,15 +47,17 @@ def canonical(row):
     return (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def verify_page_bind(root, count):
+def verify_page_bind(root, count, mode=None, rows=None):
     """Refuse to place a page on CUDA unless the bind names those exact bytes and grants nothing."""
     path = Path(root) / "cuda-page-bind.json"
-    require(count in {1, 3, 128})
+    ui = mode == UI_MODE
+    require(count == len(PROTECTED_INPUTS[UI_MODE][1]) if ui else count in {1, 3, 128})
     limit = 16 * 1024 if count == 128 else 8192
     require(path.is_file() and 0 < path.stat().st_size <= limit)
     bind = json.loads(path.read_bytes())
     require(
-        bind.get("schema") == 1
+        bind.get("schema") == (2 if ui else 1)
+        and (mode is None or bind.get("selection") == mode)
         and bind.get("grants") is False
         and bind.get("model_started_by_bind") is False
         and bind.get("opens_connection") is False
@@ -58,6 +65,20 @@ def verify_page_bind(root, count):
     )
     pages = bind.get("pages")
     require(isinstance(pages, list) and len(pages) == count)
+    if ui:
+        require(isinstance(rows, list) and len(rows) == count)
+        identities = []
+        for index, (page, row) in enumerate(zip(pages, rows)):
+            require(
+                isinstance(page, dict)
+                and page.get("row") == row["hash"]
+                and page.get("source_index") == PROTECTED_INPUTS[UI_MODE][1][index]
+                and type(page.get("bytes")) is int
+                and page["bytes"] % 3072 == 0
+            )
+            identities.append(dict(positions=page["bytes"] // 3072, row=row["hash"],
+                                   sha256=page.get("digest"), source_index=page["source_index"]))
+        require(sha(canonical(dict(pages=identities, schema=1))) == UI_CATALOG)
     for index, page in enumerate(pages):
         require(isinstance(page, dict))
         source = Path(root) / f"page-{index}"
@@ -490,16 +511,15 @@ def run():
     if protected:
         supplied.add("cuda-page-bind.json")
     require(set(cfg["files"]) == allowed and {x.name for x in inp.iterdir()} == supplied)
-    page_bind = None
     if protected:
-        page_bind = verify_page_bind(inp, len(protected[1]))
-        require(page_bind.get("selection") == mode and cfg["files"]["rows.json"] == protected[0])
+        require(cfg["files"]["rows.json"] == protected[0])
     require(cfg["files"]["model.safetensors"] == (DONOR if donor else TARGET))
     for name, digest in cfg["files"].items():
         require(file_hash(inp / name) == digest)
     rows = json.loads((inp / "rows.json").read_bytes())
     require(len(rows) == cfg["n"] and len({r["hash"] for r in rows}) == cfg["n"])
     require(all(("label" in r) == (mode == "fit") for r in rows))
+    page_bind = verify_page_bind(inp, len(protected[1]), mode, rows) if protected else None
     load_backend()
     model = Frozen(inp / "model.safetensors", donor, rows)
     versions = {k: w._version for k, w in model.w.items()}
