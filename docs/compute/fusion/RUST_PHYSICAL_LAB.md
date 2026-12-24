@@ -427,7 +427,10 @@ sensor Job empty on release.
 Use `kvalah-desktop <profile> --memory-short-run --native-capture` to
 qualify a permitted short grant and keep its primary records. The native
 campaign command records the same signed frame stream, sealed pages and
-provider transcripts in the generation's capture directory. It runs the
+provider transcripts in the generation's capture directory. Each confirmed
+receiver's wire transcript, certificate, signed process witness and Job records
+are saved before the next receiver or the broker runs. Page bodies and the
+signed page proof are captured at assembly. The campaign runs the
 frozen number of steps through the existing Governor and closes after the
 signed terminal frame. If the caller loses the response, inspect the stored
 receipt with the result command for the same grant. A controller with the

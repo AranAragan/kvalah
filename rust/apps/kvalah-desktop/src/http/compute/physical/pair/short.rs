@@ -693,6 +693,15 @@ pub(super) fn execute(
                 fragment::Start::Page
             },
         )?;
+        // The receiver Job has drained and its signed terminal witness was
+        // checked. Keep the primary records before the next peer runs.
+        // Settle the wire reservation even if evidence storage fails.
+        let verdict = verdict.and_then(|transcript| {
+            if !probe && let Some(archive) = &capture {
+                capture::record_peer_wire(archive, role, &sandbox.leaf, &transcript)?;
+            }
+            Ok(transcript)
+        });
         let (rx, tx) = wire.traffic();
         lab_traffic::finish(&authority, &key, rx.checked_add(tx).ok_or_else(invalid)?)?;
         eprintln!(
@@ -919,25 +928,6 @@ fn assemble(
                 let recv = &run.receivers[&role];
                 exclusive(&destination.join("receiver.der"), &recv.leaf)?;
                 let transcript = logs.remove(&role).ok_or_else(invalid)?;
-                if let Some(collect) = capture {
-                    collect
-                        .create(&format!("{}-receiver.der", role.name()), &recv.leaf)
-                        .map_err(io::Error::other)?;
-                    let wire = transcript
-                        .iter()
-                        .filter(|record| {
-                            record.get("paired").is_some()
-                                || matches!(record["op"].as_str(), Some("G" | "X"))
-                        })
-                        .try_fold(Vec::new(), |mut bytes, event| -> io::Result<_> {
-                            serde_json::to_writer(&mut bytes, event)?;
-                            bytes.push(b'\n');
-                            Ok(bytes)
-                        })?;
-                    collect
-                        .create(&format!("{}.ndjson", role.name()), &wire)
-                        .map_err(io::Error::other)?;
-                }
                 peers.insert(
                     role,
                     PeerProof {

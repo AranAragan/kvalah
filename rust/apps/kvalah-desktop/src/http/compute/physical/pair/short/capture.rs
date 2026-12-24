@@ -1,9 +1,10 @@
 //! Durable raw output for a single native campaign invocation.
 use super::receipt::Binding;
 use crate::memory_evidence::CAPTURE_DIAGNOSTICS_PREFIX;
+use kvalah_memory_lab::short_pages::Role;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -87,6 +88,49 @@ const CUDA_LAUNCHER: &str = "CUDA-LAUNCHER-DIAGNOSTICS.log";
 pub(in super::super) fn record_cuda_launcher(dir: &Directory, bytes: &[u8]) -> io::Result<()> {
     dir.create(CUDA_LAUNCHER, bytes).map_err(io::Error::other)
 }
+
+pub(super) fn record_peer_wire(
+    dir: &Directory,
+    role: Role,
+    receiver_certificate: &[u8],
+    transcript: &[Value],
+) -> io::Result<()> {
+    let mut wire = Vec::new();
+    let mut observations = Vec::new();
+    for event in transcript {
+        let output =
+            if event.get("paired").is_some() || matches!(event["op"].as_str(), Some("G" | "X")) {
+                &mut wire
+            } else if [
+                "appcontainer_launch",
+                "fragment_receiver_ready",
+                "fragment_read",
+                "appcontainer_terminal",
+            ]
+            .iter()
+            .any(|field| event.get(field).is_some())
+            {
+                &mut observations
+            } else {
+                continue;
+            };
+        serde_json::to_writer(&mut *output, event)?;
+        output.push(b'\n');
+    }
+    dir.create(
+        &format!("{}-receiver.der", role.name()),
+        receiver_certificate,
+    )
+    .map_err(io::Error::other)?;
+    dir.create(
+        &format!("{}-receiver-observations.ndjson", role.name()),
+        &observations,
+    )
+    .map_err(io::Error::other)?;
+    dir.create(&format!("{}.ndjson", role.name()), &wire)
+        .map_err(io::Error::other)
+}
+
 const CAPTURE_LIMIT: u64 = 8 * 1024 * 1024;
 
 pub(in super::super) fn directory_name(generation: &str) -> String {
@@ -246,6 +290,57 @@ mod tests {
         assert!(pins.verify(&sha, &sha, Some(&another)).is_err());
         assert!(pins.verify(&sha, &sha, None).is_err());
         pins.verify(&sha, &sha, Some(&sha))
+    }
+
+    #[test]
+    fn completed_receiver_wire_can_be_recovered_before_page_assembly() -> io::Result<()> {
+        let path = tempfile::tempdir()?;
+        let transfer = Directory::open(path.path()).map_err(io::Error::other)?;
+        let paired = json!({"paired":true, "session":"fixture"});
+        let read = json!({"op":"G", "receipt":"signed-read-bytes"});
+        let terminal = json!({"op":"X", "receipt":"signed-terminal-bytes"});
+        let launch = json!({"appcontainer_launch":true, "pid":16});
+        let witness = json!({"fragment_read":{"pid":16}, "signature":"signed-process-witness"});
+        let process_exit = json!({"appcontainer_terminal":true, "pid":16, "job_drained":true});
+        let transcript = [
+            launch.clone(),
+            paired.clone(),
+            json!({"event":"local observer detail"}),
+            read.clone(),
+            terminal.clone(),
+            witness.clone(),
+            process_exit.clone(),
+        ];
+        let certificate = b"fixture receiver certificate";
+        record_peer_wire(&transfer, Role::Rog, certificate, &transcript)?;
+        // A subsequent role can fail without ever preparing page assembly.
+        let persisted = std::fs::read_to_string(path.path().join("rog.ndjson"))?;
+        let actual: Vec<Value> = persisted
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(actual, [paired, read, terminal]);
+        let observed =
+            std::fs::read_to_string(path.path().join("rog-receiver-observations.ndjson"))?;
+        let actual: Vec<Value> = observed
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(actual, [launch, witness, process_exit]);
+        assert_eq!(
+            std::fs::read(path.path().join("rog-receiver.der"))?,
+            certificate
+        );
+        assert!(!path.path().join("mac.ndjson").exists());
+        assert!(!path.path().join("page-seal.json").exists());
+        assert!(
+            record_peer_wire(&transfer, Role::Rog, b"foreign certificate", &transcript).is_err()
+        );
+        assert_eq!(
+            std::fs::read(path.path().join("rog-receiver.der"))?,
+            certificate
+        );
+        Ok(())
     }
 
     #[test]
