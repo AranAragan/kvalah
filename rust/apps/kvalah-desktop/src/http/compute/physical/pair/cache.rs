@@ -79,6 +79,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         Some(ReadGrant::Short(_)) => "mt01-short-read",
         Some(ReadGrant::Campaign(_)) => "mt01-campaign-read",
         Some(ReadGrant::Qualification(_)) => "mt01-cache-qualification-read-v1",
+        Some(ReadGrant::UiQualification(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "UI fragment providers require their dedicated local admission",
+            ));
+        }
         None => "mt01-cache",
     };
     if mode == "--cache-stop" && args.is_empty() {

@@ -3,6 +3,7 @@ use super::{Hash, check, hash, hex, parse_id};
 use crate::{
     campaign::{self, Cache},
     short_pages::Role,
+    ui_qualification,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -40,12 +41,22 @@ pub struct QualificationReads {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiQualificationReads {
+    pub run: String,
+    pub role: Role,
+    pub ui_qualification: String,
+    pub reads: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum ReadGrant {
     Single(SingleFragment),
     Short(ReadSequence),
     Campaign(CampaignReads),
     Qualification(QualificationReads),
+    UiQualification(UiQualificationReads),
 }
 
 impl ReadGrant {
@@ -55,6 +66,7 @@ impl ReadGrant {
             Self::Short(grant) => &grant.run,
             Self::Campaign(grant) => &grant.run,
             Self::Qualification(grant) => &grant.run,
+            Self::UiQualification(grant) => &grant.run,
         }
     }
 
@@ -64,6 +76,7 @@ impl ReadGrant {
             Self::Short(grant) => &grant.reads,
             Self::Campaign(grant) => &grant.reads,
             Self::Qualification(grant) => &grant.reads,
+            Self::UiQualification(grant) => &grant.reads,
         }
     }
 
@@ -78,6 +91,15 @@ impl ReadGrant {
                         && self.run() != "0000000000000000",
                 )?;
                 campaign::check_qualification_reads(grant.role, &grant.reads)?;
+            }
+            Self::UiQualification(grant) => {
+                check(
+                    grant.role != Role::Msi
+                        && grant.ui_qualification == ui_qualification::REGISTERED_ADDENDUM
+                        && self.run().bytes().all(|b| !b.is_ascii_uppercase())
+                        && self.run() != "0000000000000000",
+                )?;
+                ui_qualification::verify_read_order(grant.role, &grant.reads)?;
             }
             _ => check((1..=15).contains(&self.reads().len()))?,
         }
@@ -102,6 +124,7 @@ impl ReadGrant {
         match self {
             Self::Campaign(grant) => Some(grant.role),
             Self::Qualification(grant) => Some(grant.role),
+            Self::UiQualification(grant) => Some(grant.role),
             _ => None,
         }
     }
@@ -136,6 +159,64 @@ pub(super) fn phone_cache_qualification(raw: &[u8], limit: u64) -> std::io::Resu
     let plan = ReadGrant::Qualification(grant);
     plan.validate()?;
     Ok(plan)
+}
+
+#[cfg(test)]
+pub(crate) fn check_closed_ui_read_grants(staged: &std::path::Path) -> std::io::Result<()> {
+    for role in [Role::Rog, Role::Mac, Role::S21] {
+        let raw = std::fs::read(staged.join(format!("{}-reads.json", role.name())))?;
+        let declaration = UiQualificationReads {
+            run: "0123456789abcdef".into(),
+            role,
+            ui_qualification: ui_qualification::REGISTERED_ADDENDUM.into(),
+            reads: serde_json::from_slice(&raw)?,
+        };
+        let grant = ReadGrant::UiQualification(declaration.clone());
+        grant.validate()?;
+        let serialized = serde_json::to_vec(&grant)?;
+        let received: ReadGrant = serde_json::from_slice(&serialized)?;
+        assert_eq!(received, grant);
+        assert_eq!(received.subject()?, grant.subject()?);
+        let reads = grant.reads();
+        let commands = u32::try_from(reads.len()).map_err(std::io::Error::other)?;
+        assert!(grant.permits(0, b'G', parse_id(&reads[0])?).is_ok());
+        assert!(grant.permits(0, b'P', parse_id(&reads[0])?).is_err());
+        assert!(grant.permits(commands - 1, b'X', [0; 32]).is_err());
+        assert!(grant.permits(commands, b'X', [0; 32]).is_ok());
+        assert!(grant.permits(commands + 1, b'X', [0; 32]).is_err());
+        let window = super::planned_wire_window(commands + 1)?;
+        assert!(phone_short_grant(&serialized, super::planned_wire_window(16)?).is_err());
+        assert!(
+            phone_cache_qualification(
+                &serialized,
+                super::planned_wire_window(campaign::S21_CACHE_QUALIFICATION_READS + 1)?,
+            )
+            .is_err()
+        );
+        if role == Role::S21 {
+            assert_eq!(window, 1_754_112);
+        }
+        let mut changed = declaration.clone();
+        changed.reads.swap(0, 1);
+        assert!(ReadGrant::UiQualification(changed).validate().is_err());
+        for changed in [
+            UiQualificationReads {
+                role: Role::Msi,
+                ..declaration.clone()
+            },
+            UiQualificationReads {
+                ui_qualification: "0".repeat(64),
+                ..declaration.clone()
+            },
+            UiQualificationReads {
+                run: "0000000000000000".into(),
+                ..declaration.clone()
+            },
+        ] {
+            assert!(ReadGrant::UiQualification(changed).validate().is_err());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -412,7 +493,12 @@ mod receiver {
         let started = Instant::now();
         let raw = read_limited(Path::new("fragment-receiver.json"), 64 * 1024)?;
         let p: FragmentReceiver = serde_json::from_slice(&raw)?;
-        check(matches!(p.fragment, ReadGrant::Campaign(_)) || raw.len() <= 8192)?;
+        check(
+            matches!(
+                p.fragment,
+                ReadGrant::Campaign(_) | ReadGrant::UiQualification(_)
+            ) || raw.len() <= 8192,
+        )?;
         p.fragment.validate()?;
         parse_id(&p.peer)?;
         check(

@@ -511,8 +511,11 @@ fresh directory. The manifest describes the frozen input and projected wire
 allowances. The native scorer binding checks the exact registered source
 indices, row identities, page digests and byte counts against the scoped
 catalog. This binding has its own format version. The short and full
-campaigns retain their existing bindings. Actual execution requires the
-separate protected grant. The offline score verification command requires the
+campaigns retain their existing bindings. The UI read grant binds the
+registered addendum, one provider and its exact ordered cold reads. It can
+be consumed by the protected broker with the scoped catalog. Provider local
+consent and the protected one-attempt launcher are prerequisites for actual
+execution. The offline score verification command requires the
 registered `ui-catalog.json` for this selection and checks all 32 source pages
 and 128 CUDA scores against the closed reference.
 

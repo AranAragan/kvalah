@@ -1341,7 +1341,9 @@ mod tests {
         use std::{env, fs, path::PathBuf};
         let stage = env::var_os("MT013_UI_STAGED_DIR").ok_or_else(bad)?;
         let reference = env::var_os("MT013_UI_SCORING_REFERENCE").ok_or_else(bad)?;
-        let catalog = fs::read(PathBuf::from(stage).join(ui_qualification::CATALOG_FILE))?;
+        let stage = PathBuf::from(stage);
+        crate::fragment::check_closed_ui_read_grants(&stage)?;
+        let catalog = fs::read(stage.join(ui_qualification::CATALOG_FILE))?;
         let reference = fs::read(reference)?;
         let observed: Value = serde_json::from_slice(&reference)?;
         let mode = Selection::ScoreUiQualificationV1;

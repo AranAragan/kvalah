@@ -215,6 +215,10 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
                         ReadGrant::Short(_)
                     )
                     | ("mt01-score-short-cache-v1", ReadGrant::Qualification(_))
+                    | (
+                        "mt01-score-ui-qualification-v1",
+                        ReadGrant::UiQualification(_)
+                    )
                     | ("mt01-score-four", ReadGrant::Campaign(_))
             ),
         "fragment sandbox request differs from the authorized generation",
@@ -804,7 +808,10 @@ pub(super) fn supervise(
     let mut pipes = Some((input, output));
     let mut bridged = None;
     let (sender, events) = mpsc::channel();
-    let diagnostic_limit = if matches!(plan.fragment, ReadGrant::Campaign(_)) {
+    let diagnostic_limit = if matches!(
+        plan.fragment,
+        ReadGrant::Campaign(_) | ReadGrant::UiQualification(_)
+    ) {
         (plan.fragment.reads().len() as u64 + 16) * 1024
     } else {
         32_768

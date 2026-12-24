@@ -25,7 +25,10 @@ pub mod receiver_evidence;
 pub mod registered_storage;
 #[cfg(windows)]
 mod short_broker;
-pub use fragment::{CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment};
+pub use fragment::{
+    CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment,
+    UiQualificationReads,
+};
 #[cfg(windows)]
 pub use short_broker::{BROKER_FAILURE_FILE, BrokerRequest, PeerProof};
 mod signed_pages;

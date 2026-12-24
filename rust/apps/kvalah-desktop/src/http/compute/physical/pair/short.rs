@@ -16,7 +16,7 @@ use kvalah_memory_lab::{
     broker_evidence::BROKER_MEMORY_LIMIT_BYTES,
     campaign, planned_wire_window, short_campaign,
     short_pages::{self, Role, Selection},
-    verify_page_proof,
+    ui_qualification, verify_page_proof,
 };
 use kvalah_platform::appcontainer;
 use kvalah_protocol::hash::sha256_reader;
@@ -143,7 +143,7 @@ pub(super) struct Admission {
 }
 
 pub(super) fn route_bytes(dir: &Directory, selection: Selection) -> io::Result<Vec<u8>> {
-    if selection.is_campaign() {
+    if selection.catalog_file().is_some() {
         dir.read("route.json", 128 * 1024)
             .map_err(io::Error::other)?
             .ok_or_else(invalid)
@@ -168,7 +168,7 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
     let cache = selection
         .cache(route.verified_cache_rows)
         .map_err(|_| io::Error::other("short cache policy"))?;
-    let catalog = if selection.is_campaign() {
+    if selection.is_campaign() {
         ensure(
             route
                 .full_run_evidence_sha256
@@ -176,18 +176,27 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
                 .is_some_and(|pin| kvalah_transport::parse_certificate_pin(pin).is_ok()),
             "campaign evidence index pin is missing",
         )?;
-        let catalog = dir
-            .read(campaign::CATALOG_FILE, 64 * 1024)
-            .map_err(io::Error::other)?
-            .ok_or_else(invalid)?;
-        Some(catalog)
     } else {
         ensure(
             route.full_run_evidence_sha256.is_none(),
-            "short cache policy",
+            "limited qualification cannot carry a campaign approval",
         )?;
-        None
-    };
+    }
+    if selection == Selection::ScoreUiQualificationV1 {
+        let registration = required(dir, "ui-registration.json")?;
+        ensure(
+            lab::digest(&registration) == ui_qualification::REGISTERED_ADDENDUM,
+            "UI admission requires the registered protocol addendum",
+        )?;
+    }
+    let catalog = selection
+        .catalog_file()
+        .map(|file| {
+            dir.read(file, 64 * 1024)
+                .map_err(io::Error::other)?
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
     let desktop = fragment::digest_file(&std::env::current_exe()?)?;
     ensure(route.desktop == desktop, "short route Desktop SHA changed")?;
     let rows = read_regular(
@@ -246,6 +255,13 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
                 if grant.role == role =>
             {
                 grant.reads == campaign::schedule(&plan, role, cache)?.fetch
+            }
+            (
+                Selection::ScoreUiQualificationV1,
+                Some(campaign::Cache::Cold),
+                ReadGrant::UiQualification(grant),
+            ) if grant.role == role => {
+                grant.reads == campaign::schedule(&plan, role, campaign::Cache::Cold)?.fetch
             }
             (_, None, ReadGrant::Short(grant)) => grant.reads == plan.reads(role),
             _ => false,
@@ -331,7 +347,7 @@ impl Admission {
     }
 
     fn proof_limit(&self) -> u64 {
-        if self.plan.selection.is_campaign() {
+        if self.plan.selection.catalog_file().is_some() {
             CAMPAIGN_PROOF_LIMIT
         } else {
             MAX_PROOF
@@ -905,7 +921,8 @@ fn assemble(
         exclusive(&input.join("rows.json"), &run.rows)?;
         exclusive(&input.join("bank.json"), &run.bank)?;
         if let Some(raw) = &run.catalog {
-            exclusive(&input.join(campaign::CATALOG_FILE), raw)?;
+            let filename = run.plan.selection.catalog_file().ok_or_else(invalid)?;
+            exclusive(&input.join(filename), raw)?;
         }
         let handoff = broker.join("handoff");
         fs::create_dir(&handoff)?;
@@ -968,6 +985,8 @@ fn assemble(
                 route: run.route_pin.clone(),
                 peers,
                 campaign_cache: run.campaign_cache,
+                ui_registration: (run.plan.selection == Selection::ScoreUiQualificationV1)
+                    .then(|| ui_qualification::REGISTERED_ADDENDUM.to_owned()),
             })?,
         )
     })();

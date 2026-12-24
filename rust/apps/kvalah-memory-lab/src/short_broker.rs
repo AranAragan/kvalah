@@ -1,11 +1,11 @@
 //! Assemble authorized pages inside the no-capability broker process.
 use crate::{
-    CampaignReads, LEN, QualificationReads, ReadGrant, bad, campaign, check, deny_files, hash,
-    head, hex, parse_id, read_limited,
+    CampaignReads, LEN, QualificationReads, ReadGrant, UiQualificationReads, bad, campaign, check,
+    deny_files, hash, head, hex, parse_id, read_limited,
     short_pages::{Plan, Role, Selection, StoreReadObservation},
     signed,
     signed_pages::{CAMPAIGN_PROOF_LIMIT, SignedPageProof, page_message},
-    verify_fragment_read,
+    ui_qualification, verify_fragment_read,
 };
 use ring::{
     rand::SystemRandom,
@@ -42,6 +42,8 @@ pub struct BrokerRequest {
     pub peers: BTreeMap<Role, PeerProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub campaign_cache: Option<campaign::Cache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_registration: Option<String>,
 }
 
 pub fn plain(path: &Path, directory: bool) -> io::Result<()> {
@@ -90,20 +92,26 @@ fn certified_reads(
             && report.bytes == objects.len() * LEN,
     )?;
     if let Some(cache) = campaign_cache {
-        let grant = if plan.selection.is_campaign() {
-            ReadGrant::Campaign(CampaignReads {
+        let grant = match plan.selection {
+            Selection::ScoreFour => ReadGrant::Campaign(CampaignReads {
                 run: expected.run.clone(),
                 role,
                 cache,
                 reads: objects.clone(),
-            })
-        } else {
-            ReadGrant::Qualification(QualificationReads {
+            }),
+            Selection::ScoreUiQualificationV1 => ReadGrant::UiQualification(UiQualificationReads {
+                run: expected.run.clone(),
+                role,
+                ui_qualification: ui_qualification::REGISTERED_ADDENDUM.into(),
+                reads: objects.clone(),
+            }),
+            Selection::ScoreShortCacheV1 => ReadGrant::Qualification(QualificationReads {
                 run: expected.run.clone(),
                 role,
                 cache_qualification: 1,
                 reads: objects.clone(),
-            })
+            }),
+            _ => return Err(bad()),
         };
         grant.validate()?;
         check(report.objects.is_none() && report.object == grant.subject()?)?;
@@ -199,12 +207,15 @@ pub(crate) fn assemble_short() -> io::Result<()> {
 fn assemble_pages(phase: &mut &'static str) -> io::Result<()> {
     let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
     let request: BrokerRequest = serde_json::from_slice(&raw)?;
-    check(request.selection != Selection::ScoreUiQualificationV1)?;
+    let ui = request.selection == Selection::ScoreUiQualificationV1;
+    check(
+        request.ui_registration.as_deref() == ui.then_some(ui_qualification::REGISTERED_ADDENDUM),
+    )?;
     let capacity = request
         .campaign_cache
         .map_or(0, |cache| u32::from(u16::from(cache)));
     check(request.selection.cache(capacity)? == request.campaign_cache)?;
-    check(request.selection.is_campaign() || raw.len() <= 64 * 1024)?;
+    check(request.selection.catalog_file().is_some() || raw.len() <= 64 * 1024)?;
     let generation = request.generation.parse::<u64>().map_err(|_| bad())?;
     check(generation != 0 && generation.to_string() == request.generation)?;
     parse_id(&request.route)?;
@@ -213,8 +224,8 @@ fn assemble_pages(phase: &mut &'static str) -> io::Result<()> {
     *phase = "frozen-inputs";
     let input = Path::new("inputs");
     plain(input, true)?;
-    let catalog = if request.selection.is_campaign() {
-        let path = input.join(campaign::CATALOG_FILE);
+    let catalog = if let Some(filename) = request.selection.catalog_file() {
+        let path = input.join(filename);
         plain(&path, false)?;
         Some(read_limited(&path, 64 * 1024)?)
     } else {
@@ -351,7 +362,7 @@ fn assemble_pages(phase: &mut &'static str) -> io::Result<()> {
         })?,
     )?;
     fs::rename(out, "pages-ready")?;
-    if request.selection.is_campaign() {
+    if request.selection.catalog_file().is_some() {
         eprintln!(
             "{}",
             json!({"broker":true,"pid":std::process::id(),"pages":plan.pages.len(),
