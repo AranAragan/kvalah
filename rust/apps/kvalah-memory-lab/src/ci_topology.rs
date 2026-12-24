@@ -465,6 +465,7 @@ const CI_TOPOLOGY_RUNTIME: &str =
     r#""$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-native-runtime "$GITHUB_WORKSPACE""#;
 const NATIVE_RUNTIME_TEST: &str = "cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime";
 const NATIVE_RUNTIME_RUN: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \";
+const NATIVE_PRIVATE_UI_SCORE: &str = r"--skip short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score \";
 const OFFLOAD_ROUTING_CAPTURE: &str = r#"python -X utf8 -B rust/tests/offload/verify_auto.py "$binary" "$evidence/auto.json" "$OFFLOAD_SHA" --capture-only"#;
 const OFFLOAD_ROUTING_REVIEW: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_routing -- \";
 const OFFLOAD_ROUTING_EVIDENCE: &str = r#""$evidence/auto.json" "$OFFLOAD_SHA" --binary "$binary" > "$evidence/auto-rust-review.json""#;
@@ -705,6 +706,28 @@ fn check_native_runtime(body: &[&str]) -> io::Result<()> {
     )
 }
 
+fn check_native_workspace_tests(body: &[&str]) -> io::Result<()> {
+    let test = required_script(body, "Locked Rust workspace tests")?;
+    require(
+        test.into_iter()
+            .filter(|line| !line.starts_with('#'))
+            .eq([
+                r"(cd rust && cargo test --workspace --locked -- --include-ignored \",
+                r"--skip tests::real_fragment_retry_and_corruption \",
+                r"--skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \",
+                r"--skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \",
+                r"--skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \",
+                NATIVE_PRIVATE_UI_SCORE,
+                r"--skip fragment::receiver::prepare_offline_broker_witnesses \",
+                r"--skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \",
+                r"--skip http::compute::physical::pair::short::cuda::tests::native_cuda_mailbox_observes_owned_process_io_and_terminal \",
+                r#"--skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log""#,
+                r#"(cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log""#,
+            ]),
+        "Native CI workspace tests must run the public cases and exclude only closed fixtures",
+    )
+}
+
 fn check_migrated_acceptance_entrypoints(
     file: &str,
     job: &str,
@@ -761,6 +784,7 @@ fn check_migrated_acceptance_entrypoints(
         (NATIVE, "native") => {
             if native_runtime {
                 check_native_runtime(body)?;
+                check_native_workspace_tests(body)?;
             }
             let msrv = named_step(body, "Native ARM64 Rust 1.89.0 build")?;
             let old_budget = [
@@ -1166,6 +1190,17 @@ mod tests {
             (
                 NATIVE,
                 native.replace(NATIVE_RUNTIME_RUN, "node discarded-runtime-check.mjs"),
+            ),
+            (
+                NATIVE,
+                native.replace(NATIVE_PRIVATE_UI_SCORE, "# omitted private fixture split"),
+            ),
+            (
+                NATIVE,
+                native.replace(
+                    NATIVE_PRIVATE_UI_SCORE,
+                    r"--skip short_campaign::tests::registered_ui \",
+                ),
             ),
             (
                 NATIVE,

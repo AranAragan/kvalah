@@ -180,6 +180,15 @@ commit with the registered oracle Git object available.
 cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- <checkout> <candidate-sha> <host-triple> <platform.txt> <toolchain.log> <node-version> <node-architecture>
 ~~~
 
+Hosted Native tests the signed UI receipt scope and row integrity using public
+fixtures. For the separate closed score replay, set MT013_UI_STAGED_DIR to the
+registered catalog directory and MT013_UI_SCORING_REFERENCE to the frozen score
+reference. The replay checks 32 pages and 128 scores offline.
+
+~~~text
+cargo +1.89.0 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score -- --ignored --exact
+~~~
+
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON
 list of `{ "name": ..., "sha256": ... }` entries. The review checks the

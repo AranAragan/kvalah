@@ -1249,6 +1249,92 @@ mod tests {
         Ok(())
     }
 
+    fn test_ui_receipt(rows: Vec<Value>) -> (Value, CudaReceiptAnchor) {
+        let mode = Selection::ScoreUiQualificationV1;
+        let key = frame_signer();
+        let session = "ui-score-test-fixture";
+        let start = json!({
+            "pid":21,"index":0,"mode":mode,"data":{
+                "container":true,"capabilities":0,"access_denials":ACCESS_DENIALS
+                    .map(|role| json!({"role":role,"source":"win32","code":5}))
+            }
+        });
+        let terminal = json!({"pid":21,"steps":rows.len(),"frozen":true});
+        let mut frames = vec![signed_test_frame(&key, session, 0, &start)];
+        for (i, row) in rows.iter().enumerate() {
+            frames.push(signed_test_frame(
+                &key,
+                session,
+                i + 1,
+                &json!({"pid":21,"index":i+1,"mode":mode,"data":row}),
+            ));
+        }
+        frames.push(signed_test_frame(
+            &key,
+            session,
+            rows.len() + 1,
+            &json!({"terminal":terminal}),
+        ));
+        let anchor = CudaReceiptAnchor {
+            receipt_sha256: String::new(),
+            generation: "7".into(),
+            desktop: "aa".repeat(32),
+            route: "bb".repeat(32),
+            selection: mode,
+            reference: SCORE_REFERENCE.into(),
+            frame_key: STANDARD.encode(key.public_key().as_ref()),
+        };
+        let receipt = json!({
+            "format":receipt_format(mode, true), "reference":SCORE_REFERENCE,
+            "page_seal":"cc".repeat(32), "accepted_at":1,
+            "binding":{"generation":anchor.generation,"desktop":anchor.desktop,"route":anchor.route,
+                "selection":mode,"input":mode.input(),"protocol":crate::short_pages::PROTOCOL},
+            "scored":{"session":session,"pid":21,"rows":rows,"terminal":terminal,"frames":frames}
+        });
+        (receipt, anchor)
+    }
+
+    #[test]
+    fn registered_ui_receipt_checks_scope_and_signed_rows_without_private_scores() -> io::Result<()>
+    {
+        let rows = Selection::ScoreUiQualificationV1
+            .indices()
+            .iter()
+            .map(|index| json!({"source_index":index}))
+            .collect();
+        let (receipt, mut anchor) = test_ui_receipt(rows);
+        let raw = serde_json::to_vec(&receipt)?;
+        anchor.receipt_sha256 = hex(&hash(&raw));
+        assert_eq!(anchored_cuda_receipt(&raw, &anchor)?.1.rows.len(), 32);
+        assert!(verify_qualification_scores(&raw, &anchor, &[], None).is_err());
+
+        let mut wrong_input = receipt.clone();
+        wrong_input["binding"]["input"] = json!(Selection::ScoreShort.input());
+        let mut wrong_kind = receipt.clone();
+        wrong_kind["format"] = json!(receipt_format(Selection::ScoreFour, true));
+        let mut wrong_generation = receipt.clone();
+        wrong_generation["binding"]["generation"] = json!("8");
+        let mut changed_row = receipt.clone();
+        changed_row["scored"]["rows"][0]["source_index"] = json!(128);
+        let mut mixed_frames = receipt;
+        mixed_frames["scored"]["frames"]
+            .as_array_mut()
+            .ok_or_else(bad)?
+            .swap(1, 2);
+        for invalid in [
+            wrong_input,
+            wrong_kind,
+            wrong_generation,
+            changed_row,
+            mixed_frames,
+        ] {
+            let raw = serde_json::to_vec(&invalid)?;
+            anchor.receipt_sha256 = hex(&hash(&raw));
+            assert!(anchored_cuda_receipt(&raw, &anchor).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "private registered UI page catalog and closed CUDA scores"]
     fn registered_ui_score_review_requires_every_scoped_page_and_exact_score() -> io::Result<()> {
@@ -1328,46 +1414,7 @@ mod tests {
         // Exercise the archived receipt reader with a test-only key and
         // projected reference rows. This never contacts the supervisor.
         changed[0]["logits"][0] = json!(first);
-        let key = frame_signer();
-        let session = "private-ui-score-fixture";
-        let start = json!({
-            "pid":21,"index":0,"mode":mode,"data":{
-                "container":true,"capabilities":0,"access_denials":ACCESS_DENIALS
-                    .map(|role| json!({"role":role,"source":"win32","code":5}))
-            }
-        });
-        let terminal = json!({"pid":21,"steps":changed.len(),"frozen":true});
-        let mut frames = vec![signed_test_frame(&key, session, 0, &start)];
-        for (i, row) in changed.iter().enumerate() {
-            frames.push(signed_test_frame(
-                &key,
-                session,
-                i + 1,
-                &json!({"pid":21,"index":i+1,"mode":mode,"data":row}),
-            ));
-        }
-        frames.push(signed_test_frame(
-            &key,
-            session,
-            changed.len() + 1,
-            &json!({"terminal":terminal}),
-        ));
-        let mut anchor = CudaReceiptAnchor {
-            receipt_sha256: String::new(),
-            generation: "7".into(),
-            desktop: "aa".repeat(32),
-            route: "bb".repeat(32),
-            selection: mode,
-            reference: SCORE_REFERENCE.into(),
-            frame_key: STANDARD.encode(key.public_key().as_ref()),
-        };
-        let receipt = json!({
-            "format":receipt_format(mode, true), "reference":SCORE_REFERENCE,
-            "page_seal":"cc".repeat(32), "accepted_at":1,
-            "binding":{"generation":anchor.generation,"desktop":anchor.desktop,"route":anchor.route,
-                "selection":mode,"input":mode.input(),"protocol":crate::short_pages::PROTOCOL},
-            "scored":{"session":session,"pid":21,"rows":changed,"terminal":terminal,"frames":frames}
-        });
+        let (receipt, mut anchor) = test_ui_receipt(changed);
         let raw = serde_json::to_vec(&receipt)?;
         anchor.receipt_sha256 = hex(&hash(&raw));
         let result = verify_qualification_scores(&raw, &anchor, &reference, Some(&catalog))?;

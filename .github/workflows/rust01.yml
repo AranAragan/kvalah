@@ -131,6 +131,7 @@ jobs:
             --skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \
             --skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \
             --skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \
+            --skip short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score \
             --skip fragment::receiver::prepare_offline_broker_witnesses \
             --skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \
             --skip http::compute::physical::pair::short::cuda::tests::native_cuda_mailbox_observes_owned_process_io_and_terminal \
