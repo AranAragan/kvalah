@@ -930,7 +930,7 @@ fn check_migrated_acceptance_entrypoints(
     }
 }
 
-fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
+pub(crate) fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
         .iter()

@@ -2,11 +2,12 @@
 use crate::{
     campaign_evidence::EXPECTED_JOBS,
     ci_topology::{FUSION_SHARD_COMMAND, FUSION_SHARD_NATIVE},
-    hash, parse_id,
+    hash, hex, parse_id,
 };
 
 pub mod artifacts;
 pub mod collection;
+pub mod sources;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,6 +113,8 @@ pub struct Anchors {
     pub independent_checkout_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_inventories: Option<Vec<artifacts::RunPin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_sources_sha256: Option<String>,
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -761,12 +764,45 @@ pub fn require_complete(audit: &Audit, summary: &serde_json::Value) -> io::Resul
     Ok(())
 }
 
+pub fn verify_sources(
+    audit: &Audit,
+    primary: &Anchors,
+    raw: Option<&[u8]>,
+) -> io::Result<Option<sources::Review>> {
+    let compute = audit.jobs.iter().find(|job| job.name == COMPUTE_CPU);
+    let uses_native_shard = compute.is_some_and(|job| job.fusion_shard_step.is_some());
+    let (pin, raw) = match (primary.workflow_sources_sha256.as_deref(), raw) {
+        (Some(pin), Some(raw)) => (pin, raw),
+        (None, None) if !uses_native_shard => return Ok(None),
+        _ => {
+            return Err(invalid(
+                "CI workflow Git objects or their independent digest are missing",
+            ));
+        }
+    };
+    if hex(&hash(raw)) != pin {
+        return Err(invalid(
+            "CI workflow source archive differs from its digest",
+        ));
+    }
+    let review = sources::review(raw, &audit.commit, &audit.tree)?;
+    if (uses_native_shard || compute.is_some_and(|job| job.outcome == Outcome::ExactSuccess))
+        && uses_native_shard != review.rust_shard
+    {
+        return Err(invalid(
+            "recorded Fusion shard step differs from its workflow at checkout",
+        ));
+    }
+    Ok(Some(review))
+}
+
 /// An offline staging result. A verified job roster confers no authority.
 pub fn stage_document(
     ledger: &[u8],
     checkouts: &[u8],
     primary: &Anchors,
     scope: &crate::campaign_evidence::Scope,
+    workflow_sources: Option<&[u8]>,
     read_log: impl FnMut(u64) -> io::Result<Vec<u8>>,
     read_artifacts: impl FnMut(u64) -> io::Result<Vec<u8>>,
 ) -> io::Result<serde_json::Value> {
@@ -784,6 +820,7 @@ pub fn stage_document(
     }
     let audited = audit(ledger, checkouts, primary)?;
     require_all_jobs(&audited)?;
+    verify_sources(&audited, primary, workflow_sources)?;
     let logs = verify_job_logs(&audited, read_log)?;
     if let Some(pins) = &primary.artifact_inventories {
         artifacts::verify(&audited, &logs, pins, read_artifacts)?;
@@ -881,9 +918,15 @@ mod tests {
 
     fn stage_complete_roster(native_shard: bool) -> io::Result<()> {
         use crate::campaign_evidence::Scope;
+        let (workflow_sources, commit, tree) = if native_shard {
+            let (raw, commit, tree) = sources::fixture()?;
+            (Some(raw), commit, tree)
+        } else {
+            (None, "a".repeat(40), "b".repeat(40))
+        };
         let scope = Scope {
-            commit: "a".repeat(40),
-            tree: "b".repeat(40),
+            commit,
+            tree,
             desktop: "c".repeat(64),
             helper: "d".repeat(64),
             protocol: crate::campaign_readiness::PROTOCOL_DOCUMENT.into(),
@@ -1003,6 +1046,7 @@ mod tests {
             ledger_sha256: crate::hex(&hash(&ledger)),
             independent_checkout_sha256: crate::hex(&hash(&checkout)),
             artifact_inventories: Some(pins(&inventories)),
+            workflow_sources_sha256: workflow_sources.as_deref().map(|raw| hex(&hash(raw))),
         };
         let read = |id| {
             logs.get(&id)
@@ -1015,8 +1059,22 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| invalid("fixture inventory missing"))
         };
-        let mut document = stage_document(&ledger, &checkout, &anchors, &scope, read, read_api)?;
+        let mut document = stage_document(
+            &ledger,
+            &checkout,
+            &anchors,
+            &scope,
+            workflow_sources.as_deref(),
+            read,
+            read_api,
+        )?;
         let audited = audit(&ledger, &checkout, &anchors)?;
+        if native_shard {
+            assert!(verify_sources(&audited, &anchors, None).is_err());
+            let mut foreign = workflow_sources.clone().unwrap();
+            foreign.push(b' ');
+            assert!(verify_sources(&audited, &anchors, Some(&foreign)).is_err());
+        }
         require_complete(&audited, &document["jobs"])?;
         let checked_logs = verify_job_logs(&audited, read)?;
         let run_pins = anchors.artifact_inventories.as_deref().unwrap();
@@ -1070,6 +1128,7 @@ mod tests {
                 &checkout,
                 &anchors,
                 &scope,
+                workflow_sources.as_deref(),
                 |id| logs
                     .get(&id)
                     .cloned()

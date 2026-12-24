@@ -226,6 +226,16 @@ async fn main() -> io::Result<()> {
         return memory_evidence::hosted_ci::collect_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if matches!(
+        first.to_str(),
+        Some("--memory-capture-hosted-workflows" | "--memory-review-hosted-workflows")
+    ) {
+        return memory_evidence::hosted_ci::workflow_sources_cli(
+            first == "--memory-capture-hosted-workflows",
+            args,
+        );
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-stage-hosted-ci-input" {
         return memory_evidence::hosted_ci::stage_input(args);
     }

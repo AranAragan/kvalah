@@ -373,7 +373,9 @@ kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> 
 kvalah-desktop --memory-stage-isolation-input <evidence> <anchors.json> <closed-reference-dir>
 kvalah-desktop --memory-hosted-ci-roster
 kvalah-desktop --memory-collect-hosted-ci <scope.json> <raw-github-directory> <new-ledger.json>
-kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir] [raw-artifact-dir]
+kvalah-desktop --memory-capture-hosted-workflows <repo> <commit> <tree> <evidence>/ci-workflows.json
+kvalah-desktop --memory-review-hosted-workflows <ci-workflows.json> <commit> <tree>
+kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir] [raw-artifact-dir] [ci-workflows.json]
 kvalah-desktop --memory-quota-calibration
 kvalah-desktop --memory-quota-calibration <new-private-snapshot-dir>
 kvalah-desktop --memory-review-quota-calibration <snapshot-dir> <external-anchors.json>
@@ -419,6 +421,13 @@ and one result for the registered fixture. The CPU evidence archive includes
 the reducer and stream reports. Historical logs retain the original Node
 step and its original upload receipt. A log that claims both reducer paths
 cannot support either.
+Capture the four workflow blobs for the candidate before collecting the
+short-lived device observations. The native proof follows the commit's root
+tree to `.github/workflows`, then recomputes every blob ID and SHA-256.
+Bind the proof's digest in `workflow_sources_sha256` in the independent CI
+anchors. For the Rust shard step, staging and admission verify this proof
+and compare the checked workflow with the actual job steps. The archived
+Node step retains its original CI contract.
 The Rust roster is shared by collection and review. Collection uses a scope
 with `repository`, `commit`, `tree` and an `event` of `pull_request` or `push`.
 Preserve the Git Data commit response in `github-commit.json`, the Actions run

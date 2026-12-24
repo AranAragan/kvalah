@@ -62,16 +62,19 @@ pub fn commit(raw: &[u8]) -> io::Result<Commit<'_>> {
         .take_while(|line| line.starts_with(b"parent "))
         .map(|line| header_oid(line, b"parent "))
         .collect::<io::Result<Vec<_>>>()?;
-    // This is Git's object-address format. The review index pins the archive
-    // member separately with SHA-256.
-    let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-    digest.update(format!("commit {}\0", raw.len()).as_bytes());
-    digest.update(raw);
     Ok(Commit {
-        id: super::hex(digest.finish().as_ref()),
+        id: object_id("commit", raw),
         tree,
         parents,
     })
+}
+
+pub(crate) fn object_id(kind: &str, raw: &[u8]) -> String {
+    // Git's object-address format. Evidence members are pinned separately with SHA-256.
+    let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    digest.update(format!("{kind} {}\0", raw.len()).as_bytes());
+    digest.update(raw);
+    super::hex(digest.finish().as_ref())
 }
 
 fn chain(encoded: &[String], subject: (&str, &str), baseline: (&str, &str)) -> io::Result<()> {

@@ -804,6 +804,10 @@ pub(crate) fn primary_ci(
     let checkout = read("ci-checkouts.json")?;
     let report = ci_evidence::audit(&ledger, &checkout, &anchors)?;
     ci_evidence::require_complete(&report, &document["jobs"])?;
+    let workflow_sources = evidence
+        .read(ci_evidence::sources::MEMBER, DOCUMENT_LIMIT)
+        .map_err(io::Error::other)?;
+    ci_evidence::verify_sources(&report, &anchors, workflow_sources.as_deref())?;
     let logs = evidence.child("ci-logs", false).map_err(io::Error::other)?;
     let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
     let pins = anchors.artifact_inventories.as_deref().ok_or_else(|| {
@@ -1126,11 +1130,12 @@ pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     let (Some(ledger), Some(checkout), Some(anchors)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::Error::other(
-            "expected CI ledger, independent checkout observations, external anchors and optional raw log and artifact directories",
+            "expected CI ledger, checkout observations, anchors and optional log directory, artifact directory and workflow proof",
         ));
     };
     let logs = args.next();
     let artifacts = args.next();
+    let workflow = args.next();
     if args.next().is_some() {
         return Err(io::Error::other("unexpected CI evidence argument"));
     }
@@ -1144,12 +1149,19 @@ pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
         ));
     }
     let report = ci_evidence::audit(&ledger, &checkout, &anchors)?;
+    let workflow = workflow
+        .map(|path| read_member(Path::new(&path), DOCUMENT_LIMIT))
+        .transpose()?;
+    let workflow_review = ci_evidence::verify_sources(&report, &anchors, workflow.as_deref())?;
     if let Some(logs) = logs {
         let logs = Directory::open(Path::new(&logs)).map_err(io::Error::other)?;
         let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
         let mut output = serde_json::json!({
             "audit": report, "job_logs_verified": verified.jobs_verified, "log_checks": verified
         });
+        if let Some(workflows) = workflow_review {
+            output["workflow_sources"] = serde_json::to_value(workflows)?;
+        }
         if let Some((artifacts, pins)) = artifacts.zip(anchors.artifact_inventories.as_deref()) {
             let directory = Directory::open(Path::new(&artifacts)).map_err(io::Error::other)?;
             output["artifact_checks"] = serde_json::to_value(ci_evidence::artifacts::verify(

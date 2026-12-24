@@ -1,6 +1,6 @@
 //! Entry points for the operator's offline Hosted CI collection.
 use super::{DOCUMENT_LIMIT, hosted_artifact_inventory, hosted_log, read_member, write_member};
-use kvalah_memory_lab::ci_evidence::{self, collection};
+use kvalah_memory_lab::ci_evidence::{self, collection, sources};
 use kvalah_storage::Directory;
 use std::{ffi::OsString, io, path::Path};
 
@@ -16,6 +16,53 @@ pub(crate) fn roster_cli(mut args: impl Iterator<Item = OsString>) -> io::Result
         .map(|(workflow, name)| format!("{workflow}/{name}"))
         .collect();
     serde_json::to_writer_pretty(io::stdout().lock(), &names)?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn workflow_sources_cli(
+    capture: bool,
+    mut args: impl Iterator<Item = OsString>,
+) -> io::Result<()> {
+    let (Some(path), Some(commit), Some(tree)) = (args.next(), args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected repository or workflow proof, exact commit and tree",
+        ));
+    };
+    let commit = commit
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid Git commit"))?;
+    let tree = tree
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid Git tree"))?;
+    let path = Path::new(&path);
+    let output = args.next();
+    if args.next().is_some() || capture != output.is_some() {
+        return Err(io::Error::other(
+            "workflow capture requires a new output file",
+        ));
+    }
+    let raw = if capture {
+        super::require_kvalah_origin(path)?;
+        let snapshot = sources::capture(commit, tree, |kind, object| {
+            super::offline_git(path, &["cat-file", kind, object])
+        })?;
+        serde_json::to_vec(&snapshot)?
+    } else {
+        read_member(path, DOCUMENT_LIMIT)?
+    };
+    let review = sources::review(&raw, commit, tree)?;
+    if let Some(output) = output {
+        write_member(Path::new(&output), &raw)?;
+    }
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &serde_json::json!({
+            "commit":commit,"tree":tree,
+            "workflow_sources_sha256":kvalah_protocol::hash::sha256(&raw),
+            "review":review,
+        }),
+    )?;
     println!();
     Ok(())
 }
@@ -111,11 +158,15 @@ pub(crate) fn stage_input(mut args: impl Iterator<Item = OsString>) -> io::Resul
     let artifacts = evidence
         .child("ci-artifacts", false)
         .map_err(io::Error::other)?;
+    let workflow_sources = evidence
+        .read(sources::MEMBER, DOCUMENT_LIMIT)
+        .map_err(io::Error::other)?;
     let document = ci_evidence::stage_document(
         &ledger,
         &checkouts,
         &anchors,
         &scope,
+        workflow_sources.as_deref(),
         |job| hosted_log(&logs, job),
         |run| hosted_artifact_inventory(&artifacts, run),
     )?;
