@@ -298,6 +298,10 @@ async fn main() -> io::Result<()> {
         return ownership::lab_traffic::calibration::review_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-provider-quota" {
+        return ownership::lab_traffic::review::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-review-ui-presentation" {
         return memory_evidence::presentation_cli(args);
     }

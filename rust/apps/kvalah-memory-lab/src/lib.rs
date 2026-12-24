@@ -19,6 +19,7 @@ pub mod cuda_evidence;
 mod fixture_replay;
 mod fragment;
 pub mod git_ancestry;
+pub mod host_quota;
 mod identity;
 pub mod isolation_chain;
 pub mod native_parity;
@@ -666,6 +667,30 @@ pub fn storage(
     admission: (Arc<WireQuota>, Option<&ReadGrant>),
     guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
 ) -> io::Result<()> {
+    storage_observed(
+        endpoint,
+        peer,
+        rendezvous,
+        pin,
+        protocol,
+        admission,
+        (guard, |_| {}),
+    )
+}
+
+/// Reports the binding after successful mTLS exporter confirmation and before any G or X.
+pub fn storage_observed(
+    endpoint: SocketAddrV4,
+    peer: Ipv4Addr,
+    rendezvous: bool,
+    pin: &str,
+    protocol: &str,
+    admission: (Arc<WireQuota>, Option<&ReadGrant>),
+    (guard, observed): (
+        &mut impl FnMut(StorageAction) -> io::Result<()>,
+        impl FnOnce(String),
+    ),
+) -> io::Result<()> {
     let (quota, fragment) = admission;
     guard(StorageAction::Setup)?;
     let context = parse_id(protocol)?;
@@ -691,6 +716,7 @@ pub fn storage(
         pin,
         (&mut || guard(StorageAction::Setup), quota),
     )?;
+    observed(hex(&pair.binding()));
     serve(
         StorageLink {
             pair,

@@ -598,6 +598,26 @@ the original Android bytes as `mt013-s21-outcome-<generation>.json` and
 checks the wire signature against the pinned grant. Keep this recording with
 the corresponding transport and quota evidence.
 
+During a cache qualification the ROG and MacBook providers retain
+`mt013-quota-reserved.json`, `mt013-quota-settled.json` and
+`mt013-quota-witness.json` in their disposable profiles. The provider's
+enrolled identity signs both raw digests and the binding of its actual TLS
+session. MSI records the aggregate reservation and each settlement in
+`transfer-primary` when native capture is enabled. Keep the local provider
+meters and the MSI receiver meters in their respective directions.
+
+```text
+kvalah-desktop --memory-review-provider-quota <provider-profile> <external-anchors.json> <primary-transport-dir>
+```
+
+The anchors identify the candidate, provider scope, reservation, policy
+ceiling and signed transcript digest. Rust replays both locally dated host
+ledger writes, verifies the provider signature and matches the
+binding against the original signed G/X sequence and fragment bodies.
+For an incomplete transfer, supply neither a transcript digest nor a
+transport directory. The report then covers only the confirmed local
+ledger and provider signature.
+
 The campaign wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with

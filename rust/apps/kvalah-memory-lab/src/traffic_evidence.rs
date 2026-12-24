@@ -100,6 +100,10 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    pub fn exporter_binding(&self) -> &str {
+        &self.binding
+    }
+
     pub(crate) fn binds_receiver(&self, pin: &str, binding: &str, reads: &[String]) -> bool {
         self.pin == pin && self.binding == binding && self.reads == reads
     }

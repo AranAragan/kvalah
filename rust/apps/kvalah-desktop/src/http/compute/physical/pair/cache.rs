@@ -8,6 +8,7 @@ use crate::ownership::{
 use kvalah_memory_lab::{
     ReadGrant, StorageAction,
     campaign_readiness::{self, Device, LocalObservation},
+    host_quota::{self, ProviderReceipt},
     ui_qualification::PROVIDER_SCOPE,
 };
 
@@ -294,34 +295,39 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .map_err(io::Error::other)?;
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let result = lease.start_meter().and_then(|()| {
-        let limit = if let Some(scope) = &qualification {
+        let (limit, reservation_sha256) = if let Some(scope) = &qualification {
             let write = lab_traffic::reserve_exact_recorded(&network, available, &[(&operation, request)])?;
             let recorded = (|| {
                 let row = json!({"schema":1,"scope":scope,"operation":operation,
                     "available":available,"reserved":request,"write":write});
-                dir.create("mt013-quota-reserved.json", &serde_json::to_vec(&row)?).map_err(io::Error::other)
+                let bytes = serde_json::to_vec(&row)?;
+                dir.create("mt013-quota-reserved.json", &bytes).map_err(io::Error::other)?;
+                Ok::<_, io::Error>(lab::digest(&bytes))
             })();
-            if let Err(error) = recorded {
-                // This is before entering storage, including its socket setup.
-                lab_traffic::finish(&network, &operation, 0)?;
-                return Err(error);
+            match recorded {
+                Ok(digest) => (request, Some(digest)),
+                Err(error) => {
+                    // This is before entering storage, including its socket setup.
+                    lab_traffic::finish(&network, &operation, 0)?;
+                    return Err(error);
+                }
             }
-            request
         } else if req.fragment.is_some() {
             lab_traffic::reserve_exact(&network, available, &[(&operation, request)])?;
-            request
+            (request, None)
         } else {
-            lab_traffic::reserve(&network, &operation, available, request)?
+            (lab_traffic::reserve(&network, &operation, available, request)?, None)
         };
         let quota = kvalah_transport::duplex::WireQuota::new(limit)?;
-        let result = kvalah_memory_lab::storage(
+        let mut exporter_binding = None;
+        let result = kvalah_memory_lab::storage_observed(
             req.endpoint,
             req.peer,
             req.rendezvous,
             &req.pin,
             &req.protocol,
             (quota.clone(), req.fragment.as_ref()),
-            &mut guard,
+            (&mut guard, |value| exporter_binding = Some(value)),
         );
         let (rx, tx) = quota.traffic();
         let actual = rx.checked_add(tx).ok_or_else(invalid)?;
@@ -330,8 +336,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 Ok(write) => (Ok(()), (|| {
                     let row = json!({"schema":1,"scope":scope,"operation":operation,
                         "reserved":limit,"received":rx,"sent":tx,"storage_ok":result.is_ok(),"write":write});
-                    dir.create("mt013-quota-settled.json", &serde_json::to_vec(&row)?)
-                        .map_err(io::Error::other)
+                    let bytes = serde_json::to_vec(&row)?;
+                    dir.create("mt013-quota-settled.json", &bytes).map_err(io::Error::other)?;
+                    let receipt = ProviderReceipt {
+                        reservation_sha256: reservation_sha256.ok_or_else(invalid)?,
+                        settlement_sha256: lab::digest(&bytes),
+                        exporter_binding,
+                    };
+                    let peer = scope["local_identity"].as_str().ok_or_else(invalid)?;
+                    let signature = host_quota::sign(&receipt, peer)?;
+                    dir.create("mt013-quota-witness.json", &signature).map_err(io::Error::other)
                 })()),
                 Err(error) => (Err(error), Ok(())),
             }

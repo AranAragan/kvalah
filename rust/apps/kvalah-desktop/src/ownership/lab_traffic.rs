@@ -9,6 +9,7 @@ use std::time::Instant;
 use std::{collections::BTreeMap, io};
 
 pub(crate) mod calibration;
+pub(crate) mod review;
 
 // Only the isolated calibration uses this ledger on other platforms.
 #[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
