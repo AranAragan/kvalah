@@ -212,6 +212,7 @@ fn smoke(output: &Path, fixture: &Fixture) -> Result<(), Box<dyn Error>> {
     serde_json::to_writer_pretty(&mut file, &report)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    println!("KVALAH_FUSION_SHARD {report}");
     Ok(())
 }
 

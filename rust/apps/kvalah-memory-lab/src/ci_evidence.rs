@@ -1,5 +1,9 @@
 //! Cross-check the operator's Hosted CI ledger against separately collected job data.
-use crate::{campaign_evidence::EXPECTED_JOBS, hash, parse_id};
+use crate::{
+    campaign_evidence::EXPECTED_JOBS,
+    ci_topology::{FUSION_SHARD_COMMAND, FUSION_SHARD_NATIVE},
+    hash, parse_id,
+};
 
 pub mod artifacts;
 pub mod collection;
@@ -8,6 +12,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
+
+const COMPUTE_CPU: &str = "Compute CPU integration";
+const FUSION_SHARD_LEGACY: &str =
+    "Run node scripts/fusion-shard-smoke.mjs fusion-shard-smoke.json small";
 
 #[derive(Deserialize)]
 struct Ledger {
@@ -136,6 +144,8 @@ struct CheckedJob {
     carried_execution: Option<CarriedExecution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runner: Option<CheckedRunner>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fusion_shard_step: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -268,10 +278,13 @@ fn matches_step(label: &str, actual: &str) -> bool {
     }
 }
 
-fn checked_steps(job: &Job, policy: &StepPolicy) -> bool {
+fn checked_steps(job: &Job, policy: &StepPolicy, native_shard: bool) -> bool {
     let mut number = 0;
     let mut checkout_at = None;
     for step in &job.steps {
+        if native_shard && step.name == FUSION_SHARD_LEGACY {
+            return false;
+        }
         let justified_skip = policy
             .conditional
             .iter()
@@ -293,6 +306,11 @@ fn checked_steps(job: &Job, policy: &StepPolicy) -> bool {
 
     checkout_at.is_some_and(|checkout| {
         policy.required_for(&job.name).all(|label| {
+            let label = if native_shard && label == FUSION_SHARD_LEGACY {
+                FUSION_SHARD_NATIVE
+            } else {
+                label
+            };
             let mut matches = job
                 .steps
                 .iter()
@@ -394,6 +412,11 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             .iter()
             .find(|policy| policy.jobs.contains(&job.name))
             .ok_or_else(|| invalid("CI job has no required step policy"))?;
+        let native_shard = job.name == COMPUTE_CPU
+            && job
+                .steps
+                .iter()
+                .any(|step| step.name == FUSION_SHARD_NATIVE);
         let carried_execution = carried_execution(&job, attempts.values().copied());
         let outcome = match job.conclusion.as_deref() {
             Some("success")
@@ -414,7 +437,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
                     && carried_execution
                         .as_ref()
                         .is_none_or(|copy| copy.same_primary_log)
-                    && checked_steps(&job, policy) =>
+                    && checked_steps(&job, policy, native_shard) =>
             {
                 Outcome::ExactSuccess
             }
@@ -466,6 +489,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             outcome,
             carried_execution,
             runner,
+            fusion_shard_step: native_shard.then_some(FUSION_SHARD_NATIVE),
         });
     }
     if !observations.is_empty() || roster.len() != EXPECTED_JOBS.len() {
@@ -544,6 +568,84 @@ fn logged_uploads(text: &str) -> io::Result<Vec<UploadedArtifact>> {
     Ok(uploads)
 }
 
+fn verify_fusion_shard_log(text: &str, native: bool, commit: &str, tree: &str) -> io::Result<()> {
+    let mut legacy = 0;
+    let mut command = None;
+    let mut checkout = None;
+    let mut result = None;
+    for (line, message) in text
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, message)| message))
+        .enumerate()
+    {
+        let message = message.strip_prefix("\x1b[36;1m").unwrap_or(message);
+        let message = message.strip_suffix("\x1b[0m").unwrap_or(message);
+        if message.strip_prefix("##[group]") == Some(FUSION_SHARD_LEGACY) {
+            legacy += 1;
+        } else if message == FUSION_SHARD_COMMAND {
+            if command.replace(line).is_some() {
+                return Err(invalid("CI repeats the native Fusion shard invocation"));
+            }
+        } else if let Some(observed) = message.strip_prefix("KVALAH_FUSION_SHARD_CHECKOUT ") {
+            if checkout.replace((line, observed)).is_some() {
+                return Err(invalid("CI repeats the native Fusion shard checkout"));
+            }
+        } else if let Some(raw) = message.strip_prefix("KVALAH_FUSION_SHARD ")
+            && result.replace((line, raw)).is_some()
+        {
+            return Err(invalid("CI repeats the native Fusion shard result"));
+        }
+    }
+    if !native {
+        return if legacy == 1 && command.is_none() && checkout.is_none() && result.is_none() {
+            Ok(())
+        } else {
+            Err(invalid(
+                "legacy Fusion shard step has no unambiguous primary log",
+            ))
+        };
+    }
+    let (Some(command), Some((checkout, observed)), Some((result, raw))) =
+        (command, checkout, result)
+    else {
+        return Err(invalid(
+            "native Fusion shard command, checkout or result is missing",
+        ));
+    };
+    if legacy != 0
+        || !(command < checkout && checkout < result)
+        || observed != format!("{commit} {tree}")
+    {
+        return Err(invalid(
+            "native Fusion shard log belongs to another checkout or workflow",
+        ));
+    }
+    let proof = crate::pilot_score::parse_unique_json(raw.as_bytes())?;
+    if proof["classification"] != "MEASURED"
+        || proof["shape"] != serde_json::json!([64, 128])
+        || proof["artifact_bytes"] != 98_584
+        || proof["tensor_payload_bytes"] != 98_304
+        || proof["chunks"] != 1
+        || proof["exact_expected_sha256"]
+            != "6f96077483bc80f531d9249504c2bf94fd1588b5b9e0ca694a7dfda04d576225"
+        || proof["frozen_sha256"]
+            != "9a193a0a59af1baa03ad6b6c57ff7b83e96b8aa6dd16d215cf3605f384c43ebd"
+        || proof["memory_scope"]
+            != "process samples immediately before and after the bounded file reducer"
+        || ["rss_before_bytes", "rss_after_bytes"]
+            .iter()
+            .any(|field| proof[*field].as_u64().unwrap_or(0) == 0)
+        || ["setup_ms", "reducer_ms"]
+            .iter()
+            .any(|field| !proof[*field].as_f64().is_some_and(|ms| ms >= 0.0))
+    {
+        return Err(invalid(
+            "native Fusion shard output differs from the registered fixture",
+        ));
+    }
+    Ok(())
+}
+
 /// Replays the relevant portions of the original job logs for jobs that can
 /// be credited. The operator and independent checkout inventories must also agree.
 pub fn verify_job_logs(
@@ -584,6 +686,17 @@ pub fn verify_job_logs(
             ));
         }
         let uploads = logged_uploads(&text)?;
+        if job.name == COMPUTE_CPU {
+            let native = job.fusion_shard_step.is_some();
+            verify_fusion_shard_log(&text, native, &audit.commit, &audit.tree)?;
+            if native
+                && !uploads
+                    .iter()
+                    .any(|upload| upload.name == "compute-cpu-test-log")
+            {
+                return Err(invalid("native Fusion shard upload is missing"));
+            }
+        }
         if uploads.len() != job.expected_artifact_uploads
             || uploads.iter().any(|upload| !artifact_ids.insert(upload.id))
         {
@@ -719,8 +832,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn shard_log(commit: &str, tree: &str) -> String {
+        let report = json!({
+            "classification":"MEASURED", "shape":[64,128], "artifact_bytes":98584,
+            "tensor_payload_bytes":98304, "chunks":1,
+            "exact_expected_sha256":"6f96077483bc80f531d9249504c2bf94fd1588b5b9e0ca694a7dfda04d576225",
+            "frozen_sha256":"9a193a0a59af1baa03ad6b6c57ff7b83e96b8aa6dd16d215cf3605f384c43ebd",
+            "memory_scope":"process samples immediately before and after the bounded file reducer",
+            "rss_before_bytes":1000, "rss_after_bytes":1001, "reducer_ms":0.5, "setup_ms":1,
+        });
+        format!(
+            "0 \x1b[36;1m{FUSION_SHARD_COMMAND}\x1b[0m\n0 KVALAH_FUSION_SHARD_CHECKOUT {commit} {tree}\n0 KVALAH_FUSION_SHARD {report}\n"
+        )
+    }
+
+    #[test]
+    fn native_fusion_shard_needs_a_single_scoped_invocation_and_exact_output() -> io::Result<()> {
+        let commit = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let good = shard_log(&commit, &tree);
+        let legacy = format!("0 ##[group]{FUSION_SHARD_LEGACY}\n");
+        verify_fusion_shard_log(&good, true, &commit, &tree)?;
+        verify_fusion_shard_log(&legacy, false, &commit, &tree)?;
+        for changed in [
+            good.replace(FUSION_SHARD_COMMAND, "true"),
+            good.replace("98584", "98585"),
+            good.replace("MEASURED", "NOT_RUN"),
+            good.replace("1000", "0"),
+            good.replace("\"chunks\":1", "\"chunks\":2,\"chunks\":1"),
+            good.replace(&tree, &"c".repeat(40)),
+            good.lines().rev().map(|line| format!("{line}\n")).collect(),
+            format!("{good}{good}"),
+            format!("{legacy}{good}"),
+            legacy,
+        ] {
+            assert_ne!(changed, good);
+            assert!(verify_fusion_shard_log(&changed, true, &commit, &tree).is_err());
+        }
+        assert!(verify_fusion_shard_log(&good, false, &commit, &tree).is_err());
+        Ok(())
+    }
+
     #[test]
     fn stages_only_complete_verified_ci_and_correlates_execution_fields() -> io::Result<()> {
+        stage_complete_roster(false)?;
+        stage_complete_roster(true)
+    }
+
+    fn stage_complete_roster(native_shard: bool) -> io::Result<()> {
         use crate::campaign_evidence::Scope;
         let scope = Scope {
             commit: "a".repeat(40),
@@ -747,14 +906,25 @@ mod tests {
                 number: 1,
             }];
             for (index, label) in required_steps(workflow, name)?.into_iter().enumerate() {
-                let label = if label == "upload-artifact" {
-                    "Run actions/upload-artifact@fixture".into()
-                } else {
-                    label
+                let label = match label.as_str() {
+                    FUSION_SHARD_LEGACY if native_shard => {
+                        log.push_str(&shard_log(&scope.commit, &scope.tree));
+                        FUSION_SHARD_NATIVE.into()
+                    }
+                    FUSION_SHARD_LEGACY => {
+                        log.push_str(&format!("0 ##[group]{FUSION_SHARD_LEGACY}\n"));
+                        label
+                    }
+                    "upload-artifact" => "Run actions/upload-artifact@fixture".into(),
+                    _ => label,
                 };
                 if label.starts_with("Upload ") || matches_step("upload-artifact", &label) {
                     let digest = "f".repeat(64);
-                    let name = format!("item-{artifact_id}");
+                    let name = if label == "Upload CPU test log" {
+                        "compute-cpu-test-log".into()
+                    } else {
+                        format!("item-{artifact_id}")
+                    };
                     log.push_str(&format!(
                         "0 SHA256 digest of uploaded artifact is {digest}\n0 Artifact {name} has been successfully uploaded! Artifact ID is {artifact_id}\n",
                     ));
@@ -957,6 +1127,7 @@ mod tests {
                 outcome: Outcome::ExactSuccess,
                 carried_execution: Some(origin),
                 runner: None,
+                fusion_shard_step: None,
             }],
         };
         let mut seen = BTreeSet::new();

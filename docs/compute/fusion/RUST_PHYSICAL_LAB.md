@@ -412,6 +412,13 @@ credited jobs to `ci-logs/<job-id>.log`. Native review checks independently
 recorded checkout metadata, the latest recorded attempt, the required steps
 and the checkout line, log digest and required artifact upload receipts. Keep the original GitHub
 logs, workflow attempt records and uploaded artifacts for independent review.
+The `queued-rust-fusion-shard` policy keeps the 19 logical Hosted jobs and
+requires the native shard smoke in Compute CPU integration. Its original log
+must contain the invocation with an empty PATH, the observed commit and tree
+and one result for the registered fixture. The CPU evidence archive includes
+the reducer and stream reports. Historical logs retain the original Node
+step and its original upload receipt. A log that claims both reducer paths
+cannot support either.
 The Rust roster is shared by collection and review. Collection uses a scope
 with `repository`, `commit`, `tree` and an `event` of `pull_request` or `push`.
 Preserve the Git Data commit response in `github-commit.json`, the Actions run

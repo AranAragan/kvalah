@@ -35,7 +35,7 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology"
-          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-native-build-evidence "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-fusion-shard "$GITHUB_WORKSPACE"
       - name: Syntax check (node --check)
         run: npm run check
       - name: Tests
@@ -201,10 +201,21 @@ jobs:
           node --test --test-concurrency=1 test/compute2-stability.test.mjs test/compute2-e2e.test.mjs test/compute2-python.test.mjs test/fusion.test.mjs test/fusion-production.test.mjs | tee compute-cpu-test.log
           ! grep -Ei '^.*# skip .* (not available|runtime)' compute-cpu-test.log | grep -vi 'mlx'
       - run: node scripts/fusion-stream-smoke.mjs fusion-stream-smoke.jsonl short
-      - run: node scripts/fusion-shard-smoke.mjs fusion-shard-smoke.json small
+      - name: Native Fusion shard smoke
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kvalah-fusion-shard"
+          cargo +1.89.0 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example shard_smoke
+          printf 'KVALAH_FUSION_SHARD_CHECKOUT %s %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+          env PATH= "$CARGO_TARGET_DIR/release/examples/shard_smoke" fusion-shard-smoke.json small
       - name: Upload CPU test log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: compute-cpu-test-log
-          path: compute-cpu-test.log
+          path: |
+            compute-cpu-test.log
+            fusion-stream-smoke.jsonl
+            fusion-shard-smoke.json
+          if-no-files-found: error
