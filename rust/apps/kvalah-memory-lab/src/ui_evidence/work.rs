@@ -13,6 +13,8 @@ pub struct WorkAnchor {
     pub cuda: CudaReceiptAnchor,
     pub window_pid: u32,
     pub qpc_zero_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<super::display::DisplayAnchor>,
 }
 
 #[derive(Serialize)]

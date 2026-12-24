@@ -667,6 +667,8 @@ pub(crate) fn primary_ui_cuda(
         128 * 1024,
     )?;
     ui_evidence::work::verify(&receipt, &ui, expected)?;
+    let display = read("ui-window-trace.json", 256 * 1024)?;
+    ui_evidence::display::verify(&display, &ui, expected)?;
     short_campaign::verify_qualification_scores(
         &receipt,
         &expected.cuda,

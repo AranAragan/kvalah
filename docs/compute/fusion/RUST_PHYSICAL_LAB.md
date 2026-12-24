@@ -636,6 +636,12 @@ The evidence review checks `ui-cuda-accepted.json` against the independent
 scoring intervals from the signed frames on the MSI monotonic clock and
 compares all 128 values against the closed reference. The UI capture binds
 its window PID, session, generation and QPC epoch to those intervals.
+The gate also requires `ui-window-trace.json` and the independent
+`ui_work.display` anchor for the observer image, trace digest, session,
+QPC frequency and clock error. It reconstructs the 32 input-to-display
+sequences in each of the four windows from the DOM and matching DXGI
+marker observations. Missing or repeated markers, altered event times,
+foreign windows and summaries without the original trace are refused.
 Presentation evidence is a separate stream. For PresentMon 2.6.1, a scoped
 display identity includes the swap chain, VidPn source and layer. A
 presented frame also needs an unambiguous identifier to join to the UI

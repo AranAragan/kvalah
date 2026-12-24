@@ -1374,6 +1374,7 @@ mod tests {
             cuda,
             window_pid: 23,
             qpc_zero_ns: zero,
+            display: None,
         };
         let ui = json!({
             "window_pid": 23,

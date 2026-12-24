@@ -1,5 +1,6 @@
 //! Frozen MT01.3 Dioxus evidence checks. A software render callback is not presentation feedback.
 pub mod calibration;
+pub mod display;
 pub mod presentation;
 pub mod work;
 
