@@ -470,10 +470,12 @@ settlement for that exact generation while reporting unrelated later entries.
 An authenticated wait for the first response byte requires its own evidence.
 
 A capture with an unconfirmed Job can retain an independently anchored prefix
-of complete diagnostic records. A matched TCP result or an observed CUDA spawn
-establishes dispatch even before cleanup is known. A connection intent alone
-leaves dispatch unknown. Acceptance still requires the verified terminal and
-confirmed Job drain.
+of complete diagnostic records. A matched TCP result, a supervised flush of the
+first authenticated fragment request, or an observed CUDA spawn establishes
+dispatch before cleanup is known. The fragment observation binds the provider,
+generation, run, receiver PID and QPC ordering. A connection intent alone leaves
+dispatch unknown. Acceptance still requires the verified terminal and confirmed
+Job drain.
 
 Native capture review recognizes the registered 32-question UI qualification
 through the same selection and receipt format as the launcher. It checks the

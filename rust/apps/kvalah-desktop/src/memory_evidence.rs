@@ -29,6 +29,7 @@ use std::{
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 pub(crate) const CAPTURE_DIAGNOSTICS_PREFIX: &str = "NATIVE-DIAGNOSTICS.prefix";
+pub(crate) const FRAGMENT_RESPONSE_OBSERVATION: &str = "mt013-fragment-response-observation";
 
 pub(crate) fn string_map<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1535,14 +1536,36 @@ struct CaptureInspection {
     phone_listener_observed_ms: Option<u64>,
 }
 
+fn authenticated_fragment_dispatch(event: &serde_json::Value, generation: &str) -> bool {
+    let received = &event["observation"];
+    received["fragment_response_progress"] == "authenticated_request_flushed"
+        && received["generation"] == generation
+        && event["provider"]
+            .as_str()
+            .is_some_and(|provider| PEERS.contains(&provider))
+        && event["run"]
+            .as_str()
+            .is_some_and(|run| !run.is_empty() && received["run"] == run)
+        && received["pid"]
+            .as_u64()
+            .is_some_and(|pid| (1..=u64::from(u32::MAX)).contains(&pid))
+        && received["sequence"] == 0
+        && received["application_bytes"] == 0
+        && received["qpc_ns"]
+            .as_u64()
+            .zip(event["supervisor_received_qpc_ns"].as_u64())
+            .is_some_and(|(flushed, witnessed)| flushed > 0 && flushed <= witnessed)
+}
+
 impl CaptureInspection {
     fn record_dispatch(&mut self, diagnostics: &[u8], complete: bool, campaign: bool) {
         let mut pending = BTreeSet::new();
-        let mut tcp_attempt_observed = false;
-        let mut spawn = false;
+        let mut io_observed = self.protected_work_started == Some(true);
+        let mut spawn = self.protected_cuda_spawn_observed == Some(true);
         let mut incomplete = !complete;
         for line in diagnostics
             .split(|&byte| byte == b'\n')
+            .map(<[u8]>::trim_ascii_start)
             .filter(|line| line.starts_with(b"{"))
         {
             let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
@@ -1553,7 +1576,11 @@ impl CaptureInspection {
                 continue;
             }
             let run = event["run"].as_str().filter(|run| !run.is_empty());
-            if event["fragment_tcp_attempt"] == 1 {
+            if event["event"] == FRAGMENT_RESPONSE_OBSERVATION {
+                let authenticated = authenticated_fragment_dispatch(&event, &self.generation);
+                io_observed |= authenticated;
+                incomplete |= !authenticated;
+            } else if event["fragment_tcp_attempt"] == 1 {
                 incomplete |= run.is_none_or(|run| !pending.insert(run.to_owned()));
             } else if event["fragment_tcp_connected"].is_boolean()
                 || event["fragment_tcp_failed"] == true
@@ -1562,7 +1589,7 @@ impl CaptureInspection {
                     && run.is_some_and(|run| pending.remove(run))
                 {
                     // A measured TCP failure still proves the invocation reached product I/O.
-                    tcp_attempt_observed = true;
+                    io_observed = true;
                 } else {
                     incomplete = true;
                 }
@@ -1575,7 +1602,7 @@ impl CaptureInspection {
         } else {
             None
         };
-        self.protected_work_started = if tcp_attempt_observed || spawn {
+        self.protected_work_started = if io_observed || spawn {
             Some(true)
         } else if !incomplete && pending.is_empty() {
             Some(false)
@@ -2064,6 +2091,72 @@ mod tests {
             .replace(CAPTURE_DIAGNOSTICS_PREFIX, intent)
             .map_err(io::Error::other)?;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_fragment_dispatch_survives_a_missing_tcp_result() -> io::Result<()> {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let capture = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let request = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested",
+            "binding":{"generation":"1","selection":Selection::ScoreFour},
+        }))?;
+        capture
+            .create("LAUNCH-REQUEST.json", &request)
+            .map_err(io::Error::other)?;
+        let mut record = json!({
+            "event":"mt013-fragment-response-observation", "provider":"rog",
+            "generation":"1", "run":"read-run", "supervisor_received_qpc_ns":210,
+            "observation":{"fragment_response_progress":"authenticated_request_flushed",
+                "generation":"1", "run":"read-run", "pid":27,
+                "sequence":0, "application_bytes":0, "qpc_ns":200},
+        });
+        let review = |event: &serde_json::Value| -> io::Result<CaptureInspection> {
+            let mut prefix = serde_json::to_vec(event)?;
+            prefix.push(b'\n');
+            let supervisor = serde_json::to_vec(&json!({
+                "event":"protected_supervisor_observation","generation":"1",
+                "observation":{"job_empty":null,"diagnostics_prefix":{
+                    "bytes":prefix.len(), "sha256":sha256(&prefix).to_string(),
+                }},
+            }))?;
+            capture
+                .replace("SUPERVISOR.json", &supervisor)
+                .map_err(io::Error::other)?;
+            capture
+                .replace(CAPTURE_DIAGNOSTICS_PREFIX, &prefix)
+                .map_err(io::Error::other)?;
+            inspect_capture(
+                &capture,
+                &CaptureAnchors {
+                    request_sha256: sha256(&request).to_string(),
+                    supervisor_sha256: Some(sha256(&supervisor).to_string()),
+                    accepted_sha256: None,
+                    phone_launch: None,
+                },
+                None,
+            )
+        };
+        let mut observed = review(&record)?;
+        assert_eq!(observed.full_run_started, Some(true));
+        assert_eq!(observed.local_job_empty, None);
+        observed.record_dispatch(b"", false, true);
+        assert_eq!(observed.full_run_started, Some(true));
+        for (key, value) in [
+            ("generation", json!("2")),
+            ("run", json!("other-run")),
+            ("pid", json!(0)),
+            ("application_bytes", json!(3)),
+            ("qpc_ns", json!(211)),
+        ] {
+            let previous = record["observation"][key].clone();
+            record["observation"][key] = value;
+            assert_eq!(review(&record)?.full_run_started, None, "{key}");
+            record["observation"][key] = previous;
+        }
         Ok(())
     }
 

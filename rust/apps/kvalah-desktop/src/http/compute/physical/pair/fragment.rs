@@ -536,7 +536,7 @@ impl Events {
             eprintln!(
                 "{}",
                 json!({
-                    "event":"mt013-fragment-response-observation",
+                    "event":crate::memory_evidence::FRAGMENT_RESPONSE_OBSERVATION,
                     "provider":plan.fragment.planned_role(),
                     "generation":generation,"run":run,"observation":value,
                     "boot_ms":kvalah_platform::kernel_uptime_ms(),

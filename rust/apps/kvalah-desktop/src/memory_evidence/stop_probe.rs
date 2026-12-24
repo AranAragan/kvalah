@@ -1,5 +1,5 @@
 //! Offline replay of the historical receiver-readiness cancellation.
-use super::{read_member, string_map};
+use super::{FRAGMENT_RESPONSE_OBSERVATION, read_member, string_map};
 use kvalah_memory_lab::{campaign_evidence, stop_evidence};
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
@@ -187,18 +187,27 @@ fn transfers(log: &[u8], generation: &str) -> io::Result<BTreeMap<String, u64>> 
     let mut run = None;
     let mut completed = BTreeMap::new();
     let mut pids = BTreeSet::new();
-    for line in text.lines().filter(|line| line.starts_with('{')) {
+    for line in text
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with('{'))
+    {
         let event: Value = serde_json::from_str(line)?;
         require(
             ![
                 "fragment_tcp_attempt",
                 "fragment_tcp_connected",
+                "fragment_tcp_failed",
                 "fragment_response_progress",
                 "fragment_read",
+                "paired",
             ]
             .iter()
             .any(|key| event.get(key).is_some())
-                && event["event"] != "mt013-cuda-supervisor-spawned",
+                && !matches!(
+                    event["event"].as_str(),
+                    Some(FRAGMENT_RESPONSE_OBSERVATION | "mt013-cuda-supervisor-spawned")
+                ),
             "transport or CUDA started in the archived receiver-readiness probe",
         )?;
         if event["appcontainer_launch"] == true {
@@ -445,6 +454,30 @@ mod tests {
         reordered.swap(2, 3);
         assert!(transfers(log(&reordered).as_bytes(), "17").is_err());
         assert!(transfers(log(&valid[..7]).as_bytes(), "17").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preconnect_rejects_a_conflicting_native_transport_event() -> io::Result<()> {
+        let valid = rows();
+        let response = json!({
+            "event":"mt013-fragment-response-observation", "generation":"17", "run":valid[3]["run"],
+            "observation":{"fragment_response_progress":"authenticated_request_flushed"},
+        });
+        let shaped = format!("{}\r\n  {response}\r\n", log(&valid));
+        assert!(transfers(shaped.as_bytes(), "17").is_err());
+        for fields in [
+            response,
+            json!({"fragment_tcp_failed":true}),
+            json!({"paired":"pin"}),
+        ] {
+            let mut conflict = valid.clone();
+            conflict[3]
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            assert!(transfers(log(&conflict).as_bytes(), "17").is_err());
+        }
         Ok(())
     }
 }
