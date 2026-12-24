@@ -639,8 +639,22 @@ review. The handset's `prepare-ui` operation consumes its in-memory consent
 slot and returns a signed observation before opening a listener. The
 `start-ui` operation verifies the UI-specific MSI signature and observation
 deadline again inside the native endpoint. It consumes the persisted
-qualification marker before opening the listener. Issuing this start proof
-remains part of the protected one-attempt MSI launch path.
+qualification marker before opening the listener.
+
+`--memory-ui-qualification-run` uses the verified Workspace observer,
+checks the installed Android images and requests the UI-only token using
+four current observations. It persists the registered attempt against the
+existing host authority before submitting the token over authorized USB.
+Its protected child rechecks readiness, reads the scoped fragments and uses
+the existing AppContainer and Governor. The observer and protected work
+share the enrolled CPU allowance. The scorer sets a single QPC grid before
+its first question, after paying the loading debt. It requests row permits
+up to 8 ms before each 250 ms input tick and refuses a missed slot. Only
+the signed scoring intervals and measured compositor trace can establish
+overlap. After the scoring Job drains and the receipt is committed, the
+supervisor gives the same Workspace window its recovery period.
+`--memory-ui-qualification-result` replays the accepted scoring receipt
+without dispatching another session.
 
 The evidence review checks `ui-cuda-accepted.json` against the independent
 `ui_work` anchor in the build and the scoped catalog. It derives the 32

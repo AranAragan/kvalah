@@ -286,7 +286,7 @@ pub(in super::super) fn publish(
     authority: &Directory,
     profile: &Directory,
     binding: &Binding,
-) -> io::Result<()> {
+) -> io::Result<String> {
     let raw = authority
         .read(
             &name(binding.selection, "observed", &binding.generation)?,
@@ -303,12 +303,14 @@ pub(in super::super) fn publish(
             .map_err(io::Error::other)?
             .as_secs(),
     );
+    let session = record.scored.session.clone();
     authority
         .create(
             &name(binding.selection, "accepted", &binding.generation)?,
             &bounded_receipt(record)?,
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    Ok(session)
 }
 
 pub(in super::super) fn replay(

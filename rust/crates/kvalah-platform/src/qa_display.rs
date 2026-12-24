@@ -40,23 +40,7 @@ use windows::{
 
 const CELLS: usize = 8;
 
-/// Read the Windows performance counter and its tick frequency.
-pub fn qpc() -> io::Result<(u64, u64)> {
-    use windows_sys::Win32::System::Performance::{
-        QueryPerformanceCounter, QueryPerformanceFrequency,
-    };
-    let (mut tick, mut frequency) = (0i64, 0i64);
-    // Both calls fill initialized integers and have no system side effects.
-    if unsafe {
-        QueryPerformanceCounter(&mut tick) == 0 || QueryPerformanceFrequency(&mut frequency) == 0
-    } {
-        return Err(io::Error::last_os_error());
-    }
-    if tick <= 0 || frequency <= 0 {
-        return Err(invalid("Windows QPC is unavailable"));
-    }
-    Ok((tick as u64, frequency as u64))
-}
+pub use crate::appcontainer::performance_counter as qpc;
 
 pub struct QaMarkerRegion {
     pub left: i32,

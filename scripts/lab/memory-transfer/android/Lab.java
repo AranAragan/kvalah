@@ -335,6 +335,21 @@ public final class Lab extends Activity {
         }
     }
 
+    private static String usbStartProof(Intent intent) {
+        String raw = intent.getStringExtra("mt013_start");
+        String encoded = intent.getStringExtra("mt013_start_b64");
+        if (encoded == null) return raw;
+        if (raw != null || encoded.length() > 14_668 || !encoded.matches("[A-Za-z0-9_-]+")) return null;
+        int flags = Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP;
+        try {
+            byte[] proof = Base64.decode(encoded, flags);
+            if (proof.length > 11_000 || !encoded.equals(Base64.encodeToString(proof, flags))) return null;
+            return new String(proof, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
     // Only a visible, unlocked lab accepts management requests. The system checks
     // the sender's permission. ADB never issues local consent or an MSI signature.
     private final BroadcastReceiver controller = new BroadcastReceiver() {
@@ -378,7 +393,7 @@ public final class Lab extends Activity {
                     || ("start-ui".equals(op) && series.purpose == UsbPurpose.UI_QUALIFICATION);
             if (start && armed && running && readiness != null
                     && activeRun != null && activeRun.equals(run)) {
-                String token = intent.getStringExtra("mt013_start");
+                String token = usbStartProof(intent);
                 if (token == null || token.isEmpty() || token.length() > 11_000) return;
                 startService(new Intent(Lab.this,SessionService.class).setAction(CAMPAIGN_START)
                         .putExtra("mt013_start",token).putExtra("usb_run",run));

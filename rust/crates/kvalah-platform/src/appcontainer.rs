@@ -246,8 +246,8 @@ pub fn canonical_sid(package: &str) -> io::Result<String> {
     result
 }
 
-/// The QPC epoch and unit used by the pinned Windows numerical interpreter.
-pub fn monotonic_ns() -> io::Result<u64> {
+/// The raw counter and frequency shared by the scorer and the QA window.
+pub fn performance_counter() -> io::Result<(u64, u64)> {
     let (mut tick, mut frequency) = (0, 0);
     // SAFETY: the two counters write signed 64-bit values through live buffers.
     unsafe {
@@ -260,10 +260,15 @@ pub fn monotonic_ns() -> io::Result<u64> {
     if tick <= 0 || frequency <= 0 {
         return Err(denied("invalid QPC observation"));
     }
-    (u128::try_from(tick).map_err(io::Error::other)? * 1_000_000_000
-        / u128::try_from(frequency).map_err(io::Error::other)?)
-    .try_into()
-    .map_err(io::Error::other)
+    Ok((tick as u64, frequency as u64))
+}
+
+/// The QPC epoch and unit used by the pinned Windows numerical interpreter.
+pub fn monotonic_ns() -> io::Result<u64> {
+    let (ticks, frequency) = performance_counter()?;
+    (u128::from(ticks) * 1_000_000_000 / u128::from(frequency))
+        .try_into()
+        .map_err(io::Error::other)
 }
 
 /// Pipe duplicates with an explicit inheritance list. Only the dedicated

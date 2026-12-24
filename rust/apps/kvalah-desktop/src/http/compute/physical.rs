@@ -114,6 +114,8 @@ struct Monitor {
     short_score: Option<kvalah_memory_lab::short_campaign::ScoreFrames>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     duty: Option<duty::Duty>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    ui_permit: Option<UiPermit>,
     initial_dispatch: Option<u8>,
     started: Instant,
     governor: Governor,
@@ -125,6 +127,9 @@ struct Monitor {
     device: Option<NvidiaGpu>,
     revoked: Option<std::path::PathBuf>,
 }
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+type UiPermit = Box<dyn FnMut(u32, &str, &dyn Fn() -> io::Result<()>) -> io::Result<()>>;
 #[cfg(windows)]
 const GPU_SENSOR_WINDOW: Duration = Duration::from_secs(2);
 
@@ -198,6 +203,8 @@ impl Monitor {
             short_score: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             duty: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            ui_permit: None,
             initial_dispatch: None,
             #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
             coexist: None,
@@ -757,6 +764,15 @@ impl Monitor {
                     exchange = Some(adam::Exchange::begin(&req, seq)?);
                 }
                 dispatch_target = self.next_share(false)?;
+                #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                if let Some(permit) = &mut self.ui_permit {
+                    permit(
+                        seq,
+                        &session,
+                        self.memory_guard.as_deref().ok_or_else(invalid)?,
+                    )?;
+                    self.recent_memory_gpu()?;
+                }
                 #[cfg(all(windows, feature = "memory-transfer-lab"))]
                 if let Some(duty) = &mut self.duty {
                     duty.reserve(seq)?;

@@ -348,6 +348,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         mode.to_str(),
         Some(
             "--memory-ui-qualification-consent"
+                | "--memory-ui-qualification-run"
+                | "--memory-ui-qualification-owned"
+                | "--memory-ui-qualification-result"
                 | "--memory-ui-qualification-preflight"
                 | "--memory-ui-qualification-phone-status"
                 | "--memory-ui-qualification-phone-prepare"
@@ -794,7 +797,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return if mode == "--memory-ui-qualification-observation-request" {
             short::ui_gate::request(&admission, &root, &plan, &pinning, &current)
         } else {
-            short::ui_gate::review(&admission, &d, &root, &plan, &pinning, &current)
+            short::ui_gate::review(
+                &admission,
+                &short::ui_gate::WindowLaunch {
+                    path,
+                    profile: &d,
+                    authority: &root,
+                    recipe: &plan,
+                    config: &pinning,
+                    session: &current,
+                },
+            )
         };
     }
     if mode == "--memory-campaign-observation-request"
@@ -838,14 +851,36 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         println!("{}", String::from_utf8(seal).map_err(io::Error::other)?);
         return Ok(());
     }
-    if mode == "--memory-short-result" || mode == "--memory-campaign-result" {
+    if matches!(
+        mode.to_str(),
+        Some(
+            "--memory-short-result"
+                | "--memory-campaign-result"
+                | "--memory-ui-qualification-result"
+        )
+    ) {
         let binding = short::binding(&d, &plan, &pinning, &session)?;
         let receipt = short::replay(&root, &d, &binding)?
             .ok_or_else(|| io::Error::other("no accepted short CUDA result"))?;
         println!("{receipt}");
         return Ok(());
     }
-    if mode == "--memory-run" || mode == "--memory-short-run" || mode == "--memory-campaign-run" {
+    let ui_run = mode == "--memory-ui-qualification-run";
+    let ui_owned = mode == "--memory-ui-qualification-owned";
+    let capture_protected = campaign_command || captured_short || ui_run || ui_owned;
+    let ui_launch = || short::ui_gate::WindowLaunch {
+        path,
+        profile: &d,
+        authority: &root,
+        recipe: &plan,
+        config: &pinning,
+        session: &session,
+    };
+    if ui_run
+        || mode == "--memory-run"
+        || mode == "--memory-short-run"
+        || mode == "--memory-campaign-run"
+    {
         check(!windows::attached()?)?;
         let binding = if protected {
             let binding = short::binding(&d, &plan, &pinning, &session)?;
@@ -868,7 +903,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     &admission, &d, &root, &plan, &pinning, &session,
                 )?;
             }
-            admission.authorize(&root, &plan, &session)?;
+            if !ui_run {
+                admission.authorize(&root, &plan, &session)?;
+            }
             Some(binding)
         } else {
             None
@@ -876,6 +913,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let mut owned = Command::new(std::env::current_exe()?);
         owned.arg(path).arg(if campaign_command {
             "--memory-campaign-owned"
+        } else if ui_run {
+            "--memory-ui-qualification-owned"
         } else if protected {
             "--memory-short-owned"
         } else {
@@ -887,11 +926,43 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         if !plan.packet.mode.starts_with("score-") {
             return check(windows::supervise(path, owned)?);
         }
-        let capture = if campaign_command || captured_short {
+        let mut capture = if capture_protected {
             let binding = binding.as_ref().ok_or_else(invalid)?;
             let capture = short::capture::CampaignCapture::begin(&d, binding)?;
             capture.attach(&mut owned)?;
             Some(capture)
+        } else {
+            None
+        };
+        let ui_observer = if ui_run {
+            let started = (|| -> io::Result<_> {
+                let admission = short::prepare(path, &d, &plan)?;
+                let launch = ui_launch();
+                let observer = short::ui_gate::active_window(&admission, &launch)?;
+                let check_current = || {
+                    let current = lab::check(path, &pinning, &scope, false)?;
+                    check(
+                        current.generation == session.generation
+                            && current.receipt == session.receipt
+                            && !path.join("short-network-consumed").try_exists()?
+                            && !path.join("consumed").try_exists()?,
+                    )
+                };
+                short::ui_gate::start_phone(&admission, &launch, check_current)?;
+                Ok(observer)
+            })();
+            match started {
+                Ok(observer) => Some(observer),
+                Err(error) => {
+                    if let Some(capture) = capture.take()
+                        && let Err(recording) =
+                            capture.record_prelaunch_refusal("ui-admission", &error)
+                    {
+                        eprintln!("UI admission capture failed: {recording}");
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -919,7 +990,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let _terminal = transition_lock(&d)?;
             let current = lab::check(path, &pinning, &scope, false)?;
             check(current.generation == session.generation && current.receipt == session.receipt)?;
-            short::publish(&root, &d, &binding)?;
+            let scoring_session = short::publish(&root, &d, &binding)?;
+            if let Some(observer) = ui_observer {
+                observer.finish(&scoring_session)?;
+            }
             if pinned_capture {
                 let receipt = short::replay(&root, &d, &binding)?.ok_or_else(invalid)?;
                 println!(
@@ -946,7 +1020,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         || ui_observation
         || ui_window
         || mode == "--memory-short-deliver";
-    if mode == "--memory-short-owned" || mode == "--memory-campaign-owned" {
+    if ui_owned || mode == "--memory-short-owned" || mode == "--memory-campaign-owned" {
         windows::require_verified_parent()?;
     } else {
         check(
@@ -1011,6 +1085,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_generation = Some(session.generation);
     monitor.memory_deadline = Some(deadline);
     monitor.coexist = activity;
+    let mut ui_scorer_cpu = None;
     if plan.packet.mode.starts_with("score-") {
         let authority = &root;
         if observe_only.is_some()
@@ -1039,8 +1114,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let admission = short::prepare(path, &d, &plan)?;
         let generation = session.generation.to_string();
         monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+        if ui_owned {
+            check(marker_matches(&d, "mt013-phone-start-issued", &generation)?)?;
+            let launch = ui_launch();
+            short::ui_gate::current(&admission, &launch)?;
+            let mut observer = short::ui_gate::active_window(&admission, &launch)?;
+            ui_scorer_cpu = Some(observer.scorer_cpu(monitor.governor.policy().cpu_target_pct)?);
+            monitor.ui_permit = Some(Box::new(move |row, session, guard| {
+                observer.before_row(row, session, guard)
+            }));
+        }
         if ui_window {
-            let cpu = monitor.governor.policy().cpu_target_pct;
+            let (cpu, _) = short::ui_gate::cpu_shares(monitor.governor.policy().cpu_target_pct)?;
             monitor.finish_memory_gpu()?;
             return short::ui_gate::capture_window(
                 &admission,
@@ -1099,7 +1184,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             admission.authorize(&root, &plan, &session)?;
         }
         if transfer_only || saved.is_none() {
-            let cpu = monitor.governor.policy().cpu_target_pct;
+            let cpu = if ui_command {
+                short::ui_gate::cpu_shares(monitor.governor.policy().cpu_target_pct)?.1
+            } else {
+                monitor.governor.policy().cpu_target_pct
+            };
             let traffic = monitor
                 .governor
                 .traffic_remaining(Some(kvalah_governor::Network::Lan));
@@ -1126,6 +1215,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 println!("{output}");
                 return Ok(());
             }
+            if ui_owned {
+                short::ui_gate::current(&admission, &ui_launch())?;
+            }
             short::execute(
                 path,
                 &d,
@@ -1138,7 +1230,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     config_pin: &pinning,
                     deadline,
                     probe: short_probe,
-                    capture: campaign_command || captured_short,
+                    capture: capture_protected,
                 },
             )?;
         }
@@ -1181,7 +1273,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Err(io::Error::other("MT01 placement exceeds available VRAM"));
     }
     let policy = monitor.governor.policy();
-    let cuda_cpu_pct = policy.cpu_target_pct;
+    let cuda_cpu_pct = ui_scorer_cpu.unwrap_or(policy.cpu_target_pct);
     check(
         policy.gpu_target_pct <= 25
             && policy.cpu_target_pct <= 25
@@ -1301,7 +1393,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             )?)),
         },
     )?;
-    if campaign_command || captured_short {
+    if capture_protected {
         eprintln!(
             "{}",
             json!({
@@ -1318,7 +1410,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.initial_dispatch = monitor.duty.as_ref().map(|_| cap);
     drop(dispatch);
     monitor.gpu_phase = super::super::GpuPhase::CudaExecution;
-    let campaign_rows = if campaign_command || captured_short {
+    let campaign_rows = if capture_protected {
         Some(u32::try_from(plan.packet.n).map_err(io::Error::other)?)
     } else {
         None
@@ -1374,7 +1466,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     if let Some(binding) = short_binding {
         let scored = monitor.short_score.take().ok_or_else(invalid)?.finish()?;
-        if campaign_command || captured_short {
+        if capture_protected {
             let capture = d
                 .child(&short::capture::directory_name(&binding.generation), false)
                 .map_err(io::Error::other)?;

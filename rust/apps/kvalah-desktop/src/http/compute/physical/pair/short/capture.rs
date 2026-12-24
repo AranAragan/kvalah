@@ -206,6 +206,24 @@ impl CampaignCapture {
         ))
     }
 
+    pub(in super::super) fn record_prelaunch_refusal(
+        self,
+        stage: &'static str,
+        error: &io::Error,
+    ) -> io::Result<()> {
+        self.dir
+            .create(
+                "PRELAUNCH-REFUSAL.json",
+                &serde_json::to_vec(&json!({
+                    "schema":1,"generation":self.generation,"failure_stage":stage,
+                    "error_kind":format!("{:?}",error.kind()),"reason":error.to_string(),
+                    "scoring_supervisor_started":false,"cuda_dispatched":false,
+                    "boot_ms":kvalah_platform::kernel_uptime_ms(),
+                }))?,
+            )
+            .map_err(io::Error::other)
+    }
+
     pub(in super::super) fn record_supervisor(self, outcome: &io::Result<bool>) -> io::Result<()> {
         let observation = match outcome {
             Ok(success) => {

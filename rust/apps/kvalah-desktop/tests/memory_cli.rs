@@ -18,6 +18,11 @@ fn accounting_commands_reach_only_the_enabled_laboratory_path() -> std::io::Resu
         "--memory-stop",
         "--memory-traffic-reserve",
         "--memory-traffic-finish",
+        "--memory-ui-qualification-observe-window",
+        "--memory-ui-qualification-phone-prepare",
+        "--memory-ui-qualification-run",
+        "--memory-ui-qualification-owned",
+        "--memory-ui-qualification-result",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_kvalah-desktop"))
             .arg(profile.path())
@@ -37,6 +42,8 @@ fn accounting_commands_reach_only_the_enabled_laboratory_path() -> std::io::Resu
     assert!(!profile.path().join("consumed").exists());
     assert!(!profile.path().join("wire-request-v2.json").exists());
     assert!(!profile.path().join(".memory-transition-lock").exists());
+    assert!(!profile.path().join("mt013-phone-start-issued").exists());
+    assert_eq!(profile.path().read_dir()?.count(), 2);
     Ok(())
 }
 

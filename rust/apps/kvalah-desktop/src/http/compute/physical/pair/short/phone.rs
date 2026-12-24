@@ -1,6 +1,10 @@
 //! Scoped management of the already-authorized Android device.
 use super::*;
-use kvalah_memory_lab::android_control::{self, Status};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use kvalah_memory_lab::{
+    android_control::{self, Status},
+    campaign_readiness::{self, UiMobileStart},
+};
 use std::net::{SocketAddrV4, TcpStream};
 
 const PACKAGE: &str = "lab.kvalah.mt01";
@@ -391,6 +395,91 @@ pub(super) fn prepare_ui(
     )?;
     android_control::verify_submission(&reply)?;
     Ok(true)
+}
+
+pub(super) struct PreparedUiPhone {
+    enrolled: Enrollment,
+    deadline: Instant,
+    run: String,
+}
+
+impl PreparedUiPhone {
+    pub(super) fn start(
+        &self,
+        raw: &[u8],
+        expected: &UiMobileStart,
+        coordinator: &str,
+    ) -> io::Result<()> {
+        let wall = super::full_gate::now_ms()?;
+        let checked = campaign_readiness::ui_mobile_start(raw, coordinator, wall)?;
+        ensure(
+            checked.scope == expected.scope
+                && checked.generation == expected.generation
+                && checked.read_grant == expected.read_grant
+                && raw.len() <= 11_000,
+            "S21 UI start proof does not match the fresh protected scope",
+        )?;
+        let end = Instant::now() + Duration::from_millis(checked.fresh_until_ms - wall);
+        let token = URL_SAFE_NO_PAD.encode(raw);
+        let reply = usb_command(
+            &self.enrolled,
+            self.deadline.min(end),
+            "start-ui",
+            &self.run,
+            &["--es", "mt013_start_b64", &token],
+        )?;
+        android_control::verify_submission(&reply)
+    }
+
+    pub(super) fn confirm_listener(&self, fresh_until_ms: u64) -> io::Result<()> {
+        let remaining = fresh_until_ms
+            .checked_sub(super::full_gate::now_ms()?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "S21 UI start proof expired"))?;
+        let deadline = self
+            .deadline
+            .min(Instant::now() + Duration::from_millis(remaining));
+        while Instant::now() < deadline {
+            match usb_status(&self.enrolled, deadline, &self.run)? {
+                Status::Listening => return Ok(()),
+                Status::SignedObservation { .. } | Status::Busy => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                _ => break,
+            }
+        }
+        Err(io::Error::other(
+            "S21 UI start submitted without a confirmed listener",
+        ))
+    }
+}
+
+pub(super) fn ui_ready(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    protocol: &str,
+    session: &lab::Session,
+) -> io::Result<PreparedUiPhone> {
+    ensure(
+        matches!(&expected.fragment, ReadGrant::UiQualification(_))
+            && expected.fragment.planned_role() == Some(Role::S21),
+        "S21 start requires the exact UI read grant",
+    )?;
+    let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
+    verify_usb_attachment(&enrolled, deadline)?;
+    verify_unlocked(&enrolled, deadline)?;
+    let run = expected.fragment.run();
+    ensure(
+        matches!(
+            usb_status(&enrolled, deadline, run)?,
+            Status::SignedObservation { .. }
+        ),
+        "S21 has no prepared readiness observation for the registered UI run",
+    )?;
+    Ok(PreparedUiPhone {
+        enrolled,
+        deadline,
+        run: run.to_owned(),
+    })
 }
 
 fn usb_status(enrolled: &Enrollment, deadline: Instant, run: &str) -> io::Result<Status> {

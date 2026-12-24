@@ -1,13 +1,22 @@
 //! Readiness and the owned Workspace observer for the registered UI qualification.
 use super::{full_gate, *};
-use kvalah_memory_lab::campaign_readiness::{self, Device, UiCandidate};
+use kvalah_memory_lab::campaign_readiness::{self, Device, UiCandidate, UiMobileStart};
 
-mod window;
+pub(in super::super) mod window;
 
 const PROVIDERS: [Role; 3] = [Role::Rog, Role::Mac, Role::S21];
 const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+pub(in super::super) fn cpu_shares(total: u8) -> io::Result<(u8, u8)> {
+    ensure(
+        (2..=25).contains(&total),
+        "CPU policy cannot cover both the scorer and the QA window",
+    )?;
+    let observer = (total / 2).min(5);
+    Ok((observer, total - observer))
+}
 
 pub(in super::super) struct WindowLaunch<'a> {
     pub path: &'a Path,
@@ -130,7 +139,7 @@ pub(in super::super) fn capture_window(
         let started = json!({
             "schema":1,"scope":scope,"generation":generation,
             "window_pid":pid,"process_birth":birth.to_string(),
-            "observer_sha256":candidate.candidate.observer,
+            "observer_sha256":candidate.candidate.observer,"cpu_cap":cpu,
         });
         launch
             .profile
@@ -280,16 +289,99 @@ pub(in super::super) fn observe(
     full_gate::sign_msi(&bound, authority, &scope, policy_bytes)
 }
 
-pub(in super::super) fn review(
+pub(in super::super) fn active_window(
     admission: &Admission,
-    profile: &Directory,
-    authority: &Directory,
-    recipe: &Spec,
-    config: &str,
-    session: &lab::Session,
+    launch: &WindowLaunch<'_>,
+) -> io::Result<window::LiveWindow> {
+    let build = build(admission)?;
+    let bound = full_gate::bind(
+        admission,
+        launch.recipe,
+        launch.config,
+        launch.session,
+        launch.authority,
+    )?;
+    let grant = bound.grant();
+    let scope = campaign_readiness::ui_session_scope(&grant, &build.candidate)?;
+    window::verify_baselines(launch, &scope, grant.generation, &build.candidate.observer)
+}
+
+pub(in super::super) fn start_phone(
+    admission: &Admission,
+    launch: &WindowLaunch<'_>,
+    check_current: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let build = build(admission)?;
-    let bound = full_gate::bind(admission, recipe, config, session, authority)?;
+    let peer = &admission.route.peers[&Role::S21];
+    phone::verify_build(
+        launch.authority,
+        peer,
+        &build.android_apk,
+        &build.providers[&Role::S21],
+    )?;
+    let handset = phone::ui_ready(
+        launch.authority,
+        peer,
+        &launch.recipe.packet.protocol,
+        launch.session,
+    )?;
+    let proof = current(admission, launch)?;
+    let seal = campaign_readiness::issue_ui_mobile_start(&proof, &launch.session.identity)?;
+    check_current()?;
+    let claim = serde_json::to_vec(&json!({
+        "schema":1,"scope":proof.scope,"generation":launch.session.generation.to_string(),
+        "phone_generation":proof.generation,"commit":build.candidate.commit,
+        "tree":build.candidate.tree,"registration":ui_qualification::REGISTERED_ADDENDUM,
+        "issued_ms":proof.issued_ms,"fresh_until_ms":proof.fresh_until_ms,
+    }))?;
+    launch
+        .authority
+        .create(
+            &format!(
+                "mt013-ui-attempt-{}.json",
+                ui_qualification::REGISTERED_ADDENDUM
+            ),
+            &claim,
+        )
+        .map_err(io::Error::other)?;
+    launch
+        .profile
+        .create(
+            "mt013-phone-start-issued",
+            launch.session.generation.to_string().as_bytes(),
+        )
+        .map_err(io::Error::other)?;
+    check_current()?;
+    handset.start(&seal, &proof, &launch.session.identity)?;
+    handset.confirm_listener(proof.fresh_until_ms)
+}
+
+pub(in super::super) fn review(admission: &Admission, launch: &WindowLaunch<'_>) -> io::Result<()> {
+    let verified = current(admission, launch)?;
+    println!(
+        "{}",
+        json!({
+            "schema":1, "kind":"mt013-ui-qualification-readiness",
+            "scope":verified.scope, "generation":launch.session.generation.to_string(),
+            "evaluated_at_ms":verified.issued_ms, "readiness_fresh_until_ms":verified.fresh_until_ms,
+            "signed_observations_verified":Role::ALL.len(), "execution_permitted":false
+        })
+    );
+    Ok(())
+}
+
+pub(in super::super) fn current(
+    admission: &Admission,
+    launch: &WindowLaunch<'_>,
+) -> io::Result<UiMobileStart> {
+    let build = build(admission)?;
+    let bound = full_gate::bind(
+        admission,
+        launch.recipe,
+        launch.config,
+        launch.session,
+        launch.authority,
+    )?;
     let grant = bound.grant();
     let reservations = admission.peer_reservations()?;
     let subjects = admission.read_grant_subjects()?;
@@ -319,32 +411,36 @@ pub(in super::super) fn review(
     );
     let [msi, rog, mac, s21] = Role::ALL.map(|role| {
         let name = format!("ui-readiness-{}.json", role.name());
-        profile
+        launch
+            .profile
             .read(&name, 8192)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing {name}")))
     });
     let raw = campaign_readiness::pack_observations([&msi?, &rog?, &mac?, &s21?])?;
-    let evaluated_at_ms = full_gate::now_ms()?;
-    let verified = campaign_readiness::verify_ui_readiness(
+    campaign_readiness::verify_ui_readiness(
         &raw,
         &grant,
         &build.candidate,
         devices,
-        evaluated_at_ms,
-    )?;
-    println!(
-        "{}",
-        json!({
-            "schema":1,
-            "kind":"mt013-ui-qualification-readiness",
-            "scope":verified.scope,
-            "generation":grant.generation,
-            "evaluated_at_ms": evaluated_at_ms,
-            "readiness_fresh_until_ms":verified.fresh_until_ms,
-            "signed_observations_verified":Role::ALL.len(),
-            "execution_permitted":false
-        })
-    );
-    Ok(())
+        full_gate::now_ms()?,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observer_and_scorer_share_the_existing_cpu_limit() -> io::Result<()> {
+        assert!(cpu_shares(1).is_err());
+        for total in 2..=25 {
+            let (observer, scorer) = cpu_shares(total)?;
+            assert!((1..=5).contains(&observer));
+            assert!(scorer > 0);
+            assert_eq!(observer + scorer, total);
+        }
+        assert!(cpu_shares(26).is_err());
+        Ok(())
+    }
 }
