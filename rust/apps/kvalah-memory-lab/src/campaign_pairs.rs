@@ -193,7 +193,13 @@ fn percent(old: u128, new: u128) -> f64 {
     100.0 * (old as f64 - new as f64) / old as f64
 }
 
-fn paired(cohort: Cohort, order: [Cache; 2], ordinals: [usize; 2], arms: [&[&Arm]; 2]) -> Pair {
+fn paired(
+    cohort: Cohort,
+    order: [Cache; 2],
+    ordinals: [usize; 2],
+    arms: [&[&Arm]; 2],
+    timeline_conflicts: &BTreeSet<u64>,
+) -> Pair {
     let mut pair = Pair {
         order,
         ordinals,
@@ -239,6 +245,13 @@ fn paired(cohort: Cohort, order: [Cache; 2], ordinals: [usize; 2], arms: [&[&Arm
     }
     if !before.valid() || !after.valid() {
         pair.reason = Some("unverified terminal, release, duration or exact results");
+        return pair;
+    }
+    if [first, second]
+        .iter()
+        .any(|arm| timeline_conflicts.contains(&arm.generation))
+    {
+        pair.reason = Some("campaign owner intervals overlap or arms are out of order");
         return pair;
     }
     let wall = [before.duration().unwrap(), after.duration().unwrap()];
@@ -366,17 +379,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
                             .map(Vec::as_slice)
                             .unwrap_or_default()
                     });
-                    let mut pair = paired(cohort, order, ordinals, arms);
-                    if pair.reason.is_none()
-                        && arms
-                            .iter()
-                            .flat_map(|items| items.iter())
-                            .any(|arm| timeline_conflicts.contains(&arm.generation))
-                    {
-                        pair.reason =
-                            Some("campaign owner intervals overlap or arms are out of order");
-                    }
-                    pair
+                    paired(cohort, order, ordinals, arms, &timeline_conflicts)
                 })
                 .collect();
             let mut gains = pairs[1..]
@@ -730,6 +733,11 @@ mod tests {
         assert_eq!(result.timeline_conflicts, BTreeSet::from([2, 3]));
         assert_eq!(result.creditable_arms, 12);
         assert!(!result.classes[0].qualifies);
+        assert!(result.classes[0].aa_abs_drift_pct.is_none());
+        assert!(result.classes[0].pair_median_gain_pct.is_none());
+        assert!(result.classes[0].aggregate_repeat_reduction_pct.is_none());
+        assert!(result.classes[0].max_p95_regression_pct.is_none());
+        assert!(result.classes[0].pairs[1].wall_change_pct.is_none());
         assert!(result.classes[1].qualifies);
 
         let mut reversed = example();
