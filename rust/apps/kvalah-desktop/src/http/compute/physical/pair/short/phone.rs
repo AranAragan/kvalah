@@ -1,5 +1,6 @@
 //! Read-only management observations from the already-authorized Android device.
 use super::*;
+use kvalah_memory_lab::android_control::{self, Status};
 use std::net::{SocketAddrV4, TcpStream};
 
 const PACKAGE: &str = "lab.kvalah.mt01";
@@ -94,12 +95,22 @@ fn unlocked(power: &str, display: &str, keyguard: &str, trust: &str) -> bool {
 }
 
 fn read_command(enrolled: &Enrollment, deadline: Instant, args: &[&str]) -> io::Result<String> {
+    adb_query(enrolled, deadline, &["-s", &enrolled.serial], args)
+}
+
+fn adb_query(
+    enrolled: &Enrollment,
+    deadline: Instant,
+    selector: &[&str],
+    args: &[&str],
+) -> io::Result<String> {
     ensure(
         Instant::now() < deadline,
         "S21 management observation expired",
     )?;
     let mut cmd = Command::new(&enrolled.adb);
-    cmd.args(["-H", "127.0.0.1", "-P", "5037", "-s", &enrolled.serial])
+    cmd.args(["-H", "127.0.0.1", "-P", "5037"])
+        .args(selector)
         .args(args)
         .env_remove("ADB_SERVER_SOCKET")
         .env_remove("ANDROID_ADB_SERVER_ADDRESS")
@@ -170,13 +181,12 @@ pub(super) fn verify_build(
     )
 }
 
-pub(super) fn observe(
+fn verified_installation(
     authority: &Directory,
     expected: &fragment::Plan,
-    route: &str,
     protocol: &str,
     session: &lab::Session,
-) -> io::Result<()> {
+) -> io::Result<(Enrollment, Instant)> {
     let enrolled = enrollment(authority)?;
     ensure(
         enrolled.version == 1
@@ -243,6 +253,81 @@ pub(super) fn observe(
         found == [*expected.endpoint.ip()],
         "S21 Wi-Fi address differs from the registered route",
     )?;
+    Ok((enrolled, deadline))
+}
+
+fn shell(enrolled: &Enrollment, deadline: Instant, args: &[&str]) -> io::Result<String> {
+    read_command(
+        enrolled,
+        deadline,
+        &[["shell", "-T"].as_slice(), args].concat(),
+    )
+}
+
+fn verify_unlocked(enrolled: &Enrollment, deadline: Instant) -> io::Result<()> {
+    let trust = shell(enrolled, deadline, &["dumpsys", "trust"])?;
+    let keyguard = shell(enrolled, deadline, &["dumpsys", "window", "policy"])?;
+    let power = shell(enrolled, deadline, &["dumpsys", "power"])?;
+    let display = shell(enrolled, deadline, &["cmd", "display", "get-displays"])?;
+    ensure(
+        unlocked(&power, &display, &keyguard, &trust),
+        "S21 display or keyguard state is locked or unknown",
+    )
+}
+
+fn usb_status(enrolled: &Enrollment, deadline: Instant, run: &str) -> io::Result<Status> {
+    let reply = shell(
+        enrolled,
+        deadline,
+        &[
+            "am",
+            "broadcast",
+            "--receiver-registered-only",
+            "-a",
+            "lab.kvalah.mt01.USB",
+            "-p",
+            PACKAGE,
+            "--es",
+            "op",
+            "status",
+            "--es",
+            "mt013_run",
+            run,
+        ],
+    )?;
+    android_control::status(&reply, &enrolled.peer, Some(run))
+}
+
+pub(super) fn qualification_status(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    protocol: &str,
+    session: &lab::Session,
+) -> io::Result<Status> {
+    ensure(
+        matches!(&expected.fragment, ReadGrant::UiQualification(_)),
+        "UI phone status requires the registered S21 read grant",
+    )?;
+    let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
+    ensure(
+        expected.fragment.planned_role() == Some(Role::S21)
+            && adb_query(&enrolled, deadline, &["-d"], &["get-serialno"])?.trim()
+                == enrolled.serial,
+        "enrolled UI phone has no authorized USB transport",
+    )?;
+    verify_unlocked(&enrolled, deadline)?;
+    usb_status(&enrolled, deadline, expected.fragment.run())
+}
+
+pub(super) fn observe(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    route: &str,
+    protocol: &str,
+    session: &lab::Session,
+) -> io::Result<()> {
+    let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
+    let shell = |args: &[&str]| shell(&enrolled, deadline, args);
     let service = shell(&["dumpsys", "activity", "services", PACKAGE])?;
     let native_pid = shell(&["pidof", "libkvmt.so"])?
         .trim()
@@ -269,15 +354,16 @@ pub(super) fn observe(
             }),
         "S21 authorized service or native child not observed",
     )?;
-    let trust = shell(&["dumpsys", "trust"])?;
-    let keyguard = shell(&["dumpsys", "window", "policy"])?;
-    let power = shell(&["dumpsys", "power"])?;
-    // This returns one DisplayInfo record per display without vendor dump history.
-    let display = shell(&["cmd", "display", "get-displays"])?;
-    ensure(
-        unlocked(&power, &display, &keyguard, &trust),
-        "S21 display or keyguard state is locked or unknown",
-    )?;
+    verify_unlocked(&enrolled, deadline)?;
+    if matches!(&expected.fragment, ReadGrant::UiQualification(_)) {
+        ensure(
+            matches!(
+                usb_status(&enrolled, deadline, expected.fragment.run())?,
+                Status::Listening
+            ),
+            "S21 has no confirmed listener for the registered UI run",
+        )?;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?

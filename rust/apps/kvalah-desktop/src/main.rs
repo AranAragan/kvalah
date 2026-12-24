@@ -475,6 +475,7 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-result"
                     | "--memory-ui-qualification-consent"
                     | "--memory-ui-qualification-preflight"
+                    | "--memory-ui-qualification-phone-status"
                     | "--memory-campaign-consent"
                     | "--memory-campaign-run"
                     | "--memory-campaign-owned"

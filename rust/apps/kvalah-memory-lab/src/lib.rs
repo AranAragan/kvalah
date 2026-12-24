@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #[cfg(target_os = "android")]
 mod android_campaign;
+pub mod android_control;
 pub mod android_wire;
 pub mod attempt_evidence;
 pub mod attempt_outcome;

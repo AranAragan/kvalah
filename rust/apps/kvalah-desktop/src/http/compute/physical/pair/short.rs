@@ -314,6 +314,24 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
 }
 
 impl Admission {
+    pub(super) fn ui_phone_status(
+        &self,
+        authority: &Directory,
+        recipe: &Spec,
+        session: &lab::Session,
+    ) -> io::Result<kvalah_memory_lab::android_control::Status> {
+        ensure(
+            self.plan.selection == Selection::ScoreUiQualificationV1,
+            "UI phone status requires the registered qualification",
+        )?;
+        phone::qualification_status(
+            authority,
+            self.route.peers.get(&Role::S21).ok_or_else(invalid)?,
+            &recipe.packet.protocol,
+            session,
+        )
+    }
+
     pub(super) fn campaign_proof(&self) -> io::Result<Value> {
         ensure(
             self.plan.selection.is_campaign(),

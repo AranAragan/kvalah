@@ -346,7 +346,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let ui_mode = plan.packet.mode == UI;
     let ui_command = matches!(
         mode.to_str(),
-        Some("--memory-ui-qualification-consent" | "--memory-ui-qualification-preflight")
+        Some(
+            "--memory-ui-qualification-consent"
+                | "--memory-ui-qualification-preflight"
+                | "--memory-ui-qualification-phone-status"
+        )
     );
     if ui_command != ui_mode {
         return Err(io::Error::new(
@@ -701,6 +705,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
+    if mode == "--memory-ui-qualification-phone-status" {
+        let admission = short::prepare(path, &d, &plan)?;
+        let status = admission.ui_phone_status(&root, &plan, &session)?;
+        let current = lab::check(path, &pinning, &scope, false)?;
+        check(current.generation == session.generation && current.receipt == session.receipt)?;
+        serde_json::to_writer(io::stdout().lock(), &status)?;
+        println!();
+        return Ok(());
+    }
     if mode == "--memory-campaign-observation-request"
         || mode == "--memory-campaign-assemble-readiness"
     {
