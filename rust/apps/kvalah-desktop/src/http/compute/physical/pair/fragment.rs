@@ -216,7 +216,7 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
                     )
                     | ("mt01-score-short-cache-v1", ReadGrant::Qualification(_))
                     | (
-                        "mt01-score-ui-qualification-v1",
+                        kvalah_memory_lab::ui_qualification::EXECUTOR_SCOPE,
                         ReadGrant::UiQualification(_)
                     )
                     | ("mt01-score-four", ReadGrant::Campaign(_))

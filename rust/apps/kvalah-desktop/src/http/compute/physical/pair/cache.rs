@@ -8,6 +8,7 @@ use crate::ownership::{
 use kvalah_memory_lab::{
     ReadGrant, StorageAction,
     campaign_readiness::{self, Device, LocalObservation},
+    ui_qualification::PROVIDER_SCOPE,
 };
 
 #[derive(Deserialize)]
@@ -71,6 +72,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let req: Request = serde_json::from_slice(&bytes)?;
     req.validate()?;
     let campaign = matches!(req.fragment, Some(ReadGrant::Campaign(_)));
+    let ui = matches!(req.fragment, Some(ReadGrant::UiQualification(_)));
     if !campaign && bytes.len() > 16384 {
         return Err(invalid());
     }
@@ -79,12 +81,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         Some(ReadGrant::Short(_)) => "mt01-short-read",
         Some(ReadGrant::Campaign(_)) => "mt01-campaign-read",
         Some(ReadGrant::Qualification(_)) => "mt01-cache-qualification-read-v1",
-        Some(ReadGrant::UiQualification(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "UI fragment providers require their dedicated local admission",
-            ));
-        }
+        Some(ReadGrant::UiQualification(_)) => PROVIDER_SCOPE,
         None => "mt01-cache",
     };
     if mode == "--cache-stop" && args.is_empty() {
@@ -263,14 +260,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         }
         guard(StorageAction::Read)?;
         lab_traffic::check_available(&network, &operation, available, request)?;
-        println!(
-            "{}",
-            json!({"fragment_source_ready":true,"wire_window":request,
-                            "generation":session.generation.to_string()})
-        );
+        let mut status = json!({"fragment_source_ready":true,"wire_window":request,
+                                "generation":session.generation.to_string()});
+        if ui {
+            status["scope"] = json!(PROVIDER_SCOPE);
+            status["read_grant"] = json!(req.fragment.as_ref().ok_or_else(invalid)?.subject()?);
+        }
+        println!("{status}");
         return Ok(());
     }
-    if campaign {
+    if campaign || ui {
         guard(StorageAction::Read)?;
         lab_traffic::check_available(&network, &operation, available, request)?;
     }

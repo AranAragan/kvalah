@@ -16,6 +16,8 @@ const DEX: &str = "classes.dex";
 const NATIVE: &str = "lib/arm64-v8a/libkvmt.so";
 const COLD: &str = "assets/mt013-reads-0.json";
 const CACHED: &str = "assets/mt013-reads-512.json";
+const UI_READS: &str = "assets/mt013-ui-s21-reads.json";
+const UI_READS_DIGEST: &str = "004ce85b2246224f81dd7f274a444b3572014d837ca3f7c241cf3613853a5470";
 const SIGNATURES: [&str; 3] = [
     "META-INF/MT-LAB.SF",
     "META-INF/MT-LAB.EC",
@@ -43,24 +45,43 @@ fn regular(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-fn assets(root: &Path) -> io::Result<bool> {
+#[derive(Clone, Copy)]
+struct Assets {
+    campaign: bool,
+    ui: bool,
+}
+
+fn assets(root: &Path) -> io::Result<Assets> {
     let have_cold = root.join(COLD).try_exists()?;
     let have_cached = root.join(CACHED).try_exists()?;
     require(
         have_cold == have_cached,
         "both registered campaign read lists are required",
     )?;
-    Ok(have_cold)
+    let ui_path = root.join(UI_READS);
+    let have_ui = ui_path.try_exists()?;
+    if have_ui {
+        let raw = regular(&ui_path)?;
+        require(
+            raw.metadata()?.len() <= 8192 && sha256_reader(raw)?.to_string() == UI_READS_DIGEST,
+            "APK UI read list differs from the registered S21 scope",
+        )?;
+    }
+    Ok(Assets {
+        campaign: have_cold,
+        ui: have_ui,
+    })
 }
 
-fn payload(campaign: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+fn payload(assets: Assets) -> impl Iterator<Item = (&'static str, &'static str)> {
     [(DEX, "dex/classes.dex"), (NATIVE, NATIVE)]
         .into_iter()
         .chain(
             [(COLD, COLD), (CACHED, CACHED)]
                 .into_iter()
-                .filter(move |_| campaign),
+                .filter(move |_| assets.campaign),
         )
+        .chain(assets.ui.then_some((UI_READS, UI_READS)))
 }
 
 fn arm64_header(mut reader: impl Read) -> io::Result<[u8; 20]> {
@@ -105,7 +126,10 @@ fn inventory<R: Read + Seek>(
                     "APK campaign asset exceeds its bound",
                 )?;
             }
-            if matches!(name.as_str(), DEX | NATIVE | COLD | CACHED) {
+            if name == UI_READS {
+                require(entry.size() <= 8192, "APK UI read list exceeds its bound")?;
+            }
+            if matches!(name.as_str(), DEX | NATIVE | COLD | CACHED | UI_READS) {
                 require(
                     entry.compression() == CompressionMethod::Stored,
                     "APK payload compression differs",
@@ -150,7 +174,7 @@ impl<R: Read> Read for Counted<R> {
 }
 
 fn pack(root: &Path) -> io::Result<()> {
-    let campaign = assets(root)?;
+    let assets = assets(root)?;
     let mut base = regular(&root.join("base.apk"))?;
     let initial = inventory(
         &mut ZipArchive::new(&mut base)?,
@@ -161,7 +185,7 @@ fn pack(root: &Path) -> io::Result<()> {
     io::copy(&mut base, temporary.as_file_mut())?;
     let mut archive = ZipWriter::new_append(temporary.as_file_mut())?;
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (name, path) in payload(campaign) {
+    for (name, path) in payload(assets) {
         let mut input = regular(&root.join(path))?;
         if name == NATIVE {
             arm64_header(&mut input)?;
@@ -179,7 +203,7 @@ fn pack(root: &Path) -> io::Result<()> {
     archive.finish()?.sync_all()?;
     let names = [MANIFEST, RESOURCES]
         .into_iter()
-        .chain(payload(campaign).map(|(name, _)| name))
+        .chain(payload(assets).map(|(name, _)| name))
         .collect();
     let packed = inventory(&mut ZipArchive::new(temporary.as_file_mut())?, names)?;
     require(
@@ -195,7 +219,7 @@ fn pack(root: &Path) -> io::Result<()> {
 }
 
 fn verify(root: &Path) -> io::Result<Inventory> {
-    let campaign = assets(root)?;
+    let assets = assets(root)?;
     let mut file = regular(&root.join("MT01.apk"))?;
     let size = file.metadata()?.len();
     let sha256 = sha256_reader(&mut file)?.to_string();
@@ -203,10 +227,10 @@ fn verify(root: &Path) -> io::Result<Inventory> {
     let named = [MANIFEST, RESOURCES]
         .into_iter()
         .chain(SIGNATURES)
-        .chain(payload(campaign).map(|(name, _)| name))
+        .chain(payload(assets).map(|(name, _)| name))
         .collect();
     let entries = inventory(&mut ZipArchive::new(&mut file)?, named)?;
-    for (name, path) in payload(campaign) {
+    for (name, path) in payload(assets) {
         require(
             entries[name] == sha256_reader(regular(&root.join(path))?)?.to_string(),
             "signed QA APK payload differs from the staged input",
@@ -284,6 +308,10 @@ mod tests {
         assert!(pack(root).is_err());
         assert!(!root.join("unsigned.apk").exists());
         fs::write(root.join(CACHED), b"cached")?;
+        fs::write(root.join(UI_READS), b"unregistered UI reads")?;
+        assert!(pack(root).is_err());
+        assert!(!root.join("unsigned.apk").exists());
+        fs::remove_file(root.join(UI_READS))?;
         pack(root)?;
         let unsigned = root.join("unsigned.apk");
         let unsigned_digest = sha256_file(&unsigned)?;

@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, io};
 pub const REGISTERED_ADDENDUM: &str =
     "d5c5ab3718fd763364d80491ca00268338b3c91638f69373a356d273b1a58a2a";
 pub const MODE: &str = "score-ui-qualification-v1";
+pub const EXECUTOR_SCOPE: &str = "mt01-score-ui-qualification-v1";
+pub const PROVIDER_SCOPE: &str = "mt01-ui-qualification-read-v1";
 pub const CATALOG_FILE: &str = "ui-catalog.json";
 pub const SUBSET: &str = "db193f69e715f528569ea8ae4026a53b7e5e96a9b68ecea4386a8ff70d8cc878";
 pub const SCOPED_CATALOG: &str = "27af7a1e1bbc8f3eb97b3e4d496eb0343f23bb387a9ab8240949e64a5a0d3a62";

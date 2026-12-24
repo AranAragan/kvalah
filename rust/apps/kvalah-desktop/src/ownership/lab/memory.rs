@@ -1,6 +1,7 @@
 //! Memory Transfer consent, active-use roles and host-anchored receipts.
 use super::super::{Directory, domain, io};
 use super::{active, denied, digest, lock_grant, read, roots, time};
+use kvalah_memory_lab::ui_qualification::{EXECUTOR_SCOPE, PROVIDER_SCOPE};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -36,13 +37,15 @@ fn allows(scope: &str, role: LabRole) -> bool {
         "mt01-fragment"
         | "mt01-short-read"
         | "mt01-campaign-read"
-        | "mt01-cache-qualification-read-v1" => {
+        | "mt01-cache-qualification-read-v1"
+        | PROVIDER_SCOPE => {
             matches!(role, LabRole::Preflight | LabRole::Read)
         }
         "mt01-score-local" => matches!(role, LabRole::Preflight | LabRole::Score),
         "mt01-score-short"
         | "mt01-score-short-four"
         | "mt01-score-short-cache-v1"
+        | EXECUTOR_SCOPE
         | "mt01-score-four" => {
             matches!(role, LabRole::Preflight | LabRole::Score | LabRole::Read)
         }
@@ -132,6 +135,7 @@ fn anchored_scope(scope: &str) -> bool {
                 | "mt01-short-read"
                 | "mt01-campaign-read"
                 | "mt01-cache-qualification-read-v1"
+                | PROVIDER_SCOPE
         )
 }
 
@@ -143,9 +147,11 @@ fn requires_host_grant(scope: &str) -> bool {
             | "mt01-score-short"
             | "mt01-score-short-four"
             | "mt01-score-short-cache-v1"
+            | EXECUTOR_SCOPE
             | "mt01-score-four"
             | "mt01-campaign-read"
             | "mt01-cache-qualification-read-v1"
+            | PROVIDER_SCOPE
     )
 }
 
@@ -297,10 +303,16 @@ mod tests {
             "mt01-short-read",
             "mt01-score-short",
             "mt01-score-short-four",
+            PROVIDER_SCOPE,
+            EXECUTOR_SCOPE,
         ] {
             assert!(anchored_scope(scope) && requires_host_grant(scope));
         }
         assert!(!requires_host_grant("mt01-cache"));
         assert!(!requires_host_grant("mt01-score-local"));
+        assert!(allows(PROVIDER_SCOPE, LabRole::Read));
+        assert!(!allows(PROVIDER_SCOPE, LabRole::Score));
+        assert!(allows(EXECUTOR_SCOPE, LabRole::Score));
+        assert!(!allows(EXECUTOR_SCOPE, LabRole::Write));
     }
 }

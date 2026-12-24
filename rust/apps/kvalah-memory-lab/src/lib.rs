@@ -861,7 +861,11 @@ pub fn cli() -> io::Result<()> {
     let context = parse_id(root)?;
     let me = Identity::load(false)?;
     let worker = match mode.as_str() {
-        "serve" | "serve-campaign" | "serve-short-read" | "serve-cache-qualification"
+        "serve"
+        | "serve-campaign"
+        | "serve-short-read"
+        | "serve-cache-qualification"
+        | "serve-ui-qualification"
             if cfg!(target_os = "android") =>
         {
             Some(peer.parse::<Ipv4Addr>().map_err(|_| bad())?)
@@ -927,6 +931,16 @@ pub fn cli() -> io::Result<()> {
                 .create_new(true)
                 .write(true)
                 .open(format!("mt013-cache-qualification-used-{}", grant.run()))?;
+            used.write_all(grant.subject()?.as_bytes())?;
+            used.sync_all()?;
+            Some((grant, Instant::now() + Duration::from_secs(900)))
+        } else if mode == "serve-ui-qualification" {
+            let raw = read_limited(Path::new("mt013-ui-qualification.json"), 8192)?;
+            let grant = fragment::phone_ui_qualification(&raw, maximum)?;
+            let mut used = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open("mt013-ui-qualification-used-v1")?;
             used.write_all(grant.subject()?.as_bytes())?;
             used.sync_all()?;
             Some((grant, Instant::now() + Duration::from_secs(900)))

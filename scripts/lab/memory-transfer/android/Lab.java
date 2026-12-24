@@ -62,8 +62,19 @@ public final class Lab extends Activity {
     private static final String USB = "lab.kvalah.mt01.USB";
     private static final String SHORT = "lab.kvalah.mt01.SHORT_READ";
     private static final String CACHE_QUALIFICATION = "lab.kvalah.mt01.CACHE_QUALIFICATION_V1";
+    private static final String UI_QUALIFICATION = "lab.kvalah.mt01.UI_QUALIFICATION_V1";
     private static final String SHORT_GRANT = "mt013-short-reads.json";
     private static final String QUALIFICATION_GRANT = "mt013-cache-qualification.json";
+    private static final String UI_GRANT = "mt013-ui-qualification.json";
+    private static final String UI_READS = "mt013-ui-s21-reads.json";
+    private static final String UI_USED = "mt013-ui-qualification-used-v1";
+    private static final String UI_REGISTRATION =
+            "d5c5ab3718fd763364d80491ca00268338b3c91638f69373a356d273b1a58a2a";
+    private static final int UI_READ_COUNT = 105;
+    private static final long UI_WIRE_BOUND = (1L << 20) + (UI_READ_COUNT + 1L) * 6656;
+    enum UsbPurpose {
+        SERIES, CACHE_QUALIFICATION, UI_QUALIFICATION
+    }
     private static final String READY = "Автозапуск выключен";
     // Main looper only. No intent, saved state or previous service can arm this.
     private static final Series series = new Series();
@@ -81,6 +92,8 @@ public final class Lab extends Activity {
     private Button quota;
     private Button allowSeries;
     private Button allowQualification;
+    private Button allowUiQualification;
+    private boolean uiReadAssetPresent;
     private TextView seriesState;
     private TextView quotaMessage;
     private boolean identityReady;
@@ -94,9 +107,12 @@ public final class Lab extends Activity {
             quota.setEnabled(identityReady && idle && !armed);
             allowSeries.setEnabled(identityReady && idle && !armed && proposal == null);
             allowQualification.setEnabled(allowSeries.isEnabled());
-            String slots = series.qualificationOnly ? "Проверка кэша · запусков " + (series.shortUsed ? 0 : 1)
-                    : "Разрешено MSI · коротких запусков " + (series.shortUsed ? 0 : 1)
-                            + " · полных " + (16 - series.campaigns);
+            allowUiQualification.setEnabled(allowSeries.isEnabled() && uiReadAssetPresent && !uiConsumed(Lab.this));
+            String slots = series.purpose == UsbPurpose.SERIES
+                    ? "Разрешено MSI · коротких запусков " + (series.shortUsed ? 0 : 1)
+                        + " · полных " + (16 - series.campaigns)
+                    : (series.purpose == UsbPurpose.UI_QUALIFICATION ? "Проверка интерфейса" : "Проверка кэша")
+                        + " · запусков " + (series.shortUsed ? 0 : 1);
             seriesState.setText(armed ? slots + " · осталось "
                     + ((series.deadline - SystemClock.elapsedRealtime() + 59999) / 60000) + " мин."
                     : READY);
@@ -108,6 +124,10 @@ public final class Lab extends Activity {
 
     private static File store(Context context) {
         return context.getNoBackupFilesDir();
+    }
+
+    private static boolean uiConsumed(Context context) {
+        return new File(store(context), UI_USED).exists();
     }
 
     private static Process child(Context context, String... args) throws IOException {
@@ -177,13 +197,13 @@ public final class Lab extends Activity {
         String pending;
         int campaigns;
         boolean shortUsed;
-        boolean qualificationOnly;
+        UsbPurpose purpose = UsbPurpose.SERIES;
 
         void arm(long elapsed, long wall) {
-            arm(elapsed,wall,false);
+            arm(elapsed,wall,UsbPurpose.SERIES);
         }
 
-        void arm(long elapsed, long wall, boolean qualification) {
+        void arm(long elapsed, long wall, UsbPurpose requested) {
             if (live(elapsed,wall) || pending != null) throw new IllegalStateException();
             runs.clear();
             scopes.clear();
@@ -191,7 +211,7 @@ public final class Lab extends Activity {
             wallEnd = Math.addExact(wall,WINDOW_MS);
             shortUsed = false;
             campaigns = 0;
-            qualificationOnly = qualification;
+            purpose = requested;
         }
 
         void revoke() {
@@ -209,13 +229,14 @@ public final class Lab extends Activity {
         }
 
         boolean take(String run, String scope, long expires, long elapsed, long wall) {
-            return take(run,scope,expires,elapsed,wall,false);
+            return take(run,scope,expires,elapsed,wall,UsbPurpose.SERIES);
         }
 
-        boolean take(String run, String scope, long expires, long elapsed, long wall, boolean qualification) {
+        boolean take(String run, String scope, long expires, long elapsed, long wall, UsbPurpose requested) {
             if (!live(elapsed,wall) || pending != null || run == null
                     || !run.matches("[0-9a-f]{16}") || runs.contains(run)
-                    || qualificationOnly != qualification || (qualification && scope != null)) return false;
+                    || purpose != requested || (requested != UsbPurpose.SERIES && scope != null)
+                    || (requested == UsbPurpose.UI_QUALIFICATION && run.equals("0000000000000000"))) return false;
             if (scope == null) {
                 if (shortUsed || expires != 0 || deadline - elapsed < 900_000 || wallEnd - wall < 900_000)
                     return false;
@@ -233,12 +254,12 @@ public final class Lab extends Activity {
         }
 
         boolean accept(String run, long elapsed, long wall) {
-            return accept(run,elapsed,wall,false);
+            return accept(run,elapsed,wall,UsbPurpose.SERIES);
         }
 
-        boolean accept(String run, long elapsed, long wall, boolean qualification) {
+        boolean accept(String run, long elapsed, long wall, UsbPurpose requested) {
             if (!live(elapsed,wall) || pending == null || !pending.equals(run)
-                    || qualificationOnly != qualification) return false;
+                    || purpose != requested) return false;
             pending = null;
             return true;
         }
@@ -251,11 +272,19 @@ public final class Lab extends Activity {
                 && !keys.isKeyguardLocked() && !keys.isDeviceLocked();
     }
 
-    private void localSeriesConsent(boolean qualification) {
+    private void localSeriesConsent(UsbPurpose requested) {
         if (running || !identityReady || proposal != null || !unlocked(this)) return;
+        boolean uiOnly = requested == UsbPurpose.UI_QUALIFICATION;
+        boolean cacheOnly = requested == UsbPurpose.CACHE_QUALIFICATION;
+        if (uiOnly && (!uiReadAssetPresent || uiConsumed(this))) return;
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(qualification ? "Разрешить проверку кэша с MSI?" : "Разрешить запуск с MSI?")
-                .setMessage((qualification
+                .setTitle(uiOnly ? "Разрешить проверку интерфейса с MSI?"
+                        : cacheOnly ? "Разрешить проверку кэша с MSI?" : "Разрешить запуск с MSI?")
+                .setMessage((uiOnly
+                        ? "Один сеанс проверки интерфейса на 105 чтений. "
+                          + "Разрешение действует до 4 часов или до остановки приложения. "
+                          + "Сеанс длится до 15 минут. Для старта телефон должен быть разблокирован."
+                        : cacheOnly
                         ? "Один лабораторный сеанс проверки кэша на 12 чтений. "
                           + "Разрешение действует до 4 часов или до остановки приложения. "
                           + "Сеанс длится до 15 минут. Для старта телефон должен быть разблокирован."
@@ -265,11 +294,12 @@ public final class Lab extends Activity {
                         + "новых фрагментов. Запуск возможен при разблокированном экране. "
                         + "Кнопка «Остановить» отзывает всю серию.") + "\n\nMSI\n" + Enrollment.PIN)
                 .setNegativeButton("Отмена",null)
-                .setPositiveButton(qualification ? "Разрешить проверку" : "Разрешить серию",(d, which) -> {
+                .setPositiveButton(requested == UsbPurpose.SERIES ? "Разрешить серию" : "Разрешить проверку",(d, which) -> {
                     long now = SystemClock.elapsedRealtime(), wall = System.currentTimeMillis();
                     if (!running && identityReady && proposal == null && unlocked(this)
-                            && !series.live(now,wall)) {
-                        series.arm(now,wall,qualification);
+                            && !series.live(now,wall)
+                            && (!uiOnly || (uiReadAssetPresent && !uiConsumed(this)))) {
+                        series.arm(now,wall,requested);
                         status = "Ожидание задания MSI";
                     }
                 }).create();
@@ -312,12 +342,19 @@ public final class Lab extends Activity {
                 else {
                     String finished = !running && series.pending == null && run != null ? savedOutcome(run) : null;
                     if (finished != null) setResult(0,"terminal_" + finished,null);
-                    else setResult(0,(running || series.pending != null ? "busy_" :
-                            armed ? (series.qualificationOnly ? "qualarmed_" : "armed_") : "consent_") + phonePin,null);
+                    else {
+                        String prefix;
+                        if (running || series.pending != null) prefix = "busy_";
+                        else if (!armed) prefix = "consent_";
+                        else if (series.purpose == UsbPurpose.CACHE_QUALIFICATION) prefix = "qualarmed_";
+                        else if (series.purpose == UsbPurpose.UI_QUALIFICATION) prefix = "uiarmed_";
+                        else prefix = "armed_";
+                        setResult(0,prefix + phonePin,null);
+                    }
                 }
                 return;
             }
-            if ("start".equals(op) && armed && !series.qualificationOnly && running && readiness != null
+            if ("start".equals(op) && armed && series.purpose == UsbPurpose.SERIES && running && readiness != null
                     && activeRun != null && activeRun.equals(run)) {
                 String token = intent.getStringExtra("mt013_start");
                 if (token == null || token.isEmpty() || token.length() > 11_000) return;
@@ -328,14 +365,19 @@ public final class Lab extends Activity {
             }
             if (!identityReady || !armed || running || proposal != null) return;
             try {
-                boolean qualification = "qualify-cache".equals(op);
-                boolean small = qualification || "short".equals(op);
+                UsbPurpose requested = "qualify-ui".equals(op) ? UsbPurpose.UI_QUALIFICATION
+                        : "qualify-cache".equals(op) ? UsbPurpose.CACHE_QUALIFICATION : UsbPurpose.SERIES;
+                boolean small = requested != UsbPurpose.SERIES || "short".equals(op);
                 if (!small && !"prepare".equals(op)) return;
+                if (requested == UsbPurpose.UI_QUALIFICATION
+                        && (!uiReadAssetPresent || uiConsumed(Lab.this))) return;
                 CampaignRequest request = small ? null : new CampaignRequest(intent);
                 Intent service = new Intent(Lab.this,SessionService.class)
-                        .setAction(qualification ? CACHE_QUALIFICATION : small ? SHORT : CAMPAIGN);
+                        .setAction(requested == UsbPurpose.UI_QUALIFICATION ? UI_QUALIFICATION
+                                : requested == UsbPurpose.CACHE_QUALIFICATION ? CACHE_QUALIFICATION
+                                : small ? SHORT : CAMPAIGN);
                 if (request != null) request.into(service);
-                if (!series.take(run,small ? null : request.scope,small ? 0 : request.expires,now,wall,qualification)) return;
+                if (!series.take(run,small ? null : request.scope,small ? 0 : request.expires,now,wall,requested)) return;
                 service.putExtra("usb_run",run);
                 startForegroundService(service);
                 setResult(0,"submitted",null);
@@ -433,14 +475,25 @@ public final class Lab extends Activity {
         allowSeries.setText("Автозапуск с MSI · 4 часа");
         allowSeries.setEnabled(false);
         allowSeries.setFilterTouchesWhenObscured(true);
-        allowSeries.setOnClickListener(v -> localSeriesConsent(false));
+        allowSeries.setOnClickListener(v -> localSeriesConsent(UsbPurpose.SERIES));
         box.addView(allowSeries);
         allowQualification = new Button(this);
         allowQualification.setText("Автозапуск с MSI · одна проверка кэша");
         allowQualification.setEnabled(false);
         allowQualification.setFilterTouchesWhenObscured(true);
-        allowQualification.setOnClickListener(v -> localSeriesConsent(true));
+        allowQualification.setOnClickListener(v -> localSeriesConsent(UsbPurpose.CACHE_QUALIFICATION));
         box.addView(allowQualification);
+        allowUiQualification = new Button(this);
+        allowUiQualification.setText("Автозапуск с MSI · одна проверка интерфейса");
+        allowUiQualification.setEnabled(false);
+        allowUiQualification.setFilterTouchesWhenObscured(true);
+        allowUiQualification.setOnClickListener(v -> localSeriesConsent(UsbPurpose.UI_QUALIFICATION));
+        try (InputStream asset = getAssets().open(UI_READS)) {
+            uiReadAssetPresent = asset.read() >= 0;
+        } catch (IOException missing) {
+            uiReadAssetPresent = false;
+        }
+        if (uiReadAssetPresent) box.addView(allowUiQualification);
         seriesState = line(box,READY,14);
         message = line(box, READY, 16);
         quotaMessage = line(box, "", 14);
@@ -712,7 +765,7 @@ public final class Lab extends Activity {
         private boolean readyForStart;
         private boolean transferStarted;
         private boolean shortRead;
-        private boolean cacheQualification;
+        private UsbPurpose usbPurpose;
 
         private String allowed(boolean initial) throws IOException {
             Network actual = connection.getActiveNetwork();
@@ -888,7 +941,8 @@ public final class Lab extends Activity {
             Process process = null;
             try {
                 if (closing) return;
-                String mode = cacheQualification ? "serve-cache-qualification"
+                String mode = usbPurpose == UsbPurpose.UI_QUALIFICATION ? "serve-ui-qualification"
+                        : usbPurpose == UsbPurpose.CACHE_QUALIFICATION ? "serve-cache-qualification"
                         : shortRead ? "serve-short-read" : campaign == null ? "serve" : "serve-campaign";
                 process = child(this, mode, local + ":45891",
                         Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT, Long.toString(reservation));
@@ -944,7 +998,7 @@ public final class Lab extends Activity {
                     "mt013-reads-0.json"),48*1024),StandardCharsets.UTF_8));
             if (cold.length() != 449) throw new IOException("short_reads");
             JSONArray reads = new JSONArray();
-            if (cacheQualification) {
+            if (usbPurpose == UsbPurpose.CACHE_QUALIFICATION) {
                 java.util.Set<String> unique = new java.util.LinkedHashSet<>();
                 for (int i=0; i<15; ++i) unique.add(cold.getString(i));
                 if (unique.size() != 12) throw new IOException("qualification_reads");
@@ -953,9 +1007,25 @@ public final class Lab extends Activity {
                 for (int i=0; i<15; ++i) reads.put(cold.getString(i));
             }
             JSONObject grant = new JSONObject().put("run",run).put("reads",reads);
-            if (cacheQualification) grant.put("role","s21").put("cache_qualification",1);
+            if (usbPurpose == UsbPurpose.CACHE_QUALIFICATION) grant.put("role","s21").put("cache_qualification",1);
             byte[] raw = grant.toString().getBytes(StandardCharsets.UTF_8);
-            writePrivate(this,cacheQualification ? QUALIFICATION_GRANT : SHORT_GRANT,raw);
+            writePrivate(this,shortGrantName(),raw);
+        }
+
+        private void prepareUi(String run) throws Exception {
+            if (uiConsumed(this)) throw new IOException("ui_qualification_already_used");
+            JSONArray reads = new JSONArray(new String(readBounded(getAssets().open(UI_READS),8192),
+                    StandardCharsets.UTF_8));
+            if (reads.length() != UI_READ_COUNT) throw new IOException("ui_qualification_reads");
+            JSONObject grant = new JSONObject().put("run",run).put("role","s21")
+                    .put("ui_qualification",UI_REGISTRATION).put("reads",reads);
+            writePrivate(this,UI_GRANT,grant.toString().getBytes(StandardCharsets.UTF_8));
+        }
+
+        private String shortGrantName() {
+            if (usbPurpose == UsbPurpose.UI_QUALIFICATION) return UI_GRANT;
+            if (usbPurpose == UsbPurpose.CACHE_QUALIFICATION) return QUALIFICATION_GRANT;
+            return SHORT_GRANT;
         }
 
         private void armCampaign(CampaignRequest request) throws Exception {
@@ -1083,8 +1153,8 @@ public final class Lab extends Activity {
             status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
                     + (stopReason.isEmpty() ? "" : " · " + stopReason);
             record(clean ? "terminal" : "stopped", exit);
-            if (!clean || cacheQualification || (series.shortUsed && series.campaigns == 16)) series.revoke();
-            if (shortRead) new AtomicFile(new File(store(this),cacheQualification ? QUALIFICATION_GRANT : SHORT_GRANT)).delete();
+            if (!clean || usbPurpose != UsbPurpose.SERIES || (series.shortUsed && series.campaigns == 16)) series.revoke();
+            if (shortRead) new AtomicFile(new File(store(this),shortGrantName())).delete();
             readiness = null;
             listenerRun = null;
             activeRun = null;
@@ -1115,16 +1185,19 @@ public final class Lab extends Activity {
                 return START_NOT_STICKY;
             }
             if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action)
-                    && !SHORT.equals(action) && !CACHE_QUALIFICATION.equals(action)) {
+                    && !SHORT.equals(action) && !CACHE_QUALIFICATION.equals(action)
+                    && !UI_QUALIFICATION.equals(action)) {
                 if (!running) stopSelf(id);
                 return START_NOT_STICKY;
             }
             if (running) return START_NOT_STICKY;
-            cacheQualification = CACHE_QUALIFICATION.equals(action);
-            shortRead = cacheQualification || SHORT.equals(action);
+            usbPurpose = UI_QUALIFICATION.equals(action) ? UsbPurpose.UI_QUALIFICATION
+                    : CACHE_QUALIFICATION.equals(action) ? UsbPurpose.CACHE_QUALIFICATION : UsbPurpose.SERIES;
+            shortRead = usbPurpose != UsbPurpose.SERIES || SHORT.equals(action);
             if (shortRead || usbRun != null) {
                 if ((!shortRead && !CAMPAIGN.equals(action)) || !unlocked(this)
-                        || !series.accept(usbRun,SystemClock.elapsedRealtime(),System.currentTimeMillis(),cacheQualification)) {
+                        || (usbPurpose == UsbPurpose.UI_QUALIFICATION && uiConsumed(this))
+                        || !series.accept(usbRun,SystemClock.elapsedRealtime(),System.currentTimeMillis(),usbPurpose)) {
                     series.revoke();
                     stopSelf(id);
                     return START_NOT_STICKY;
@@ -1173,12 +1246,14 @@ public final class Lab extends Activity {
                     watchdog.post(pulse);
                     return START_NOT_STICKY;
                 }
-                if (shortRead) prepareShort(usbRun);
+                if (usbPurpose == UsbPurpose.UI_QUALIFICATION) prepareUi(usbRun);
+                else if (shortRead) prepareShort(usbRun);
                 if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 try {
-                    reservation = shortRead
-                            ? traffic.reserve(false,(1L << 20) + (cacheQualification ? 13L : 16L) * 6656)
-                            : traffic.reserve(qa);
+                    if (usbPurpose == UsbPurpose.UI_QUALIFICATION) reservation = traffic.reserve(false,UI_WIRE_BOUND);
+                    else if (shortRead) reservation = traffic.reserve(false,(1L << 20)
+                            + (usbPurpose == UsbPurpose.CACHE_QUALIFICATION ? 13L : 16L) * 6656);
+                    else reservation = traffic.reserve(qa);
                 } catch (IOException denied) {
                     throw new IOException("traffic_quota".equals(denied.getMessage())
                             ? "traffic_quota" : "traffic_budget", denied);

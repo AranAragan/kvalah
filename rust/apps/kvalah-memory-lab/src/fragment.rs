@@ -161,6 +161,17 @@ pub(super) fn phone_cache_qualification(raw: &[u8], limit: u64) -> std::io::Resu
     Ok(plan)
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(super) fn phone_ui_qualification(raw: &[u8], limit: u64) -> std::io::Result<ReadGrant> {
+    let grant: UiQualificationReads = serde_json::from_slice(raw)?;
+    check(grant.role == Role::S21)?;
+    let plan = ReadGrant::UiQualification(grant);
+    plan.validate()?;
+    let commands = u32::try_from(plan.reads().len() + 1).map_err(std::io::Error::other)?;
+    check(limit == super::planned_wire_window(commands)?)?;
+    Ok(plan)
+}
+
 #[cfg(test)]
 pub(crate) fn check_closed_ui_read_grants(staged: &std::path::Path) -> std::io::Result<()> {
     for role in [Role::Rog, Role::Mac, Role::S21] {
@@ -195,6 +206,10 @@ pub(crate) fn check_closed_ui_read_grants(staged: &std::path::Path) -> std::io::
         );
         if role == Role::S21 {
             assert_eq!(window, 1_754_112);
+            assert_eq!(phone_ui_qualification(&serialized, window)?, grant);
+            assert!(phone_ui_qualification(&serialized, window + 1).is_err());
+        } else {
+            assert!(phone_ui_qualification(&serialized, window).is_err());
         }
         let mut changed = declaration.clone();
         changed.reads.swap(0, 1);

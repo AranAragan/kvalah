@@ -513,9 +513,15 @@ indices, row identities, page digests and byte counts against the scoped
 catalog. This binding has its own format version. The short and full
 campaigns retain their existing bindings. The UI read grant binds the
 registered addendum, one provider and its exact ordered cold reads. It can
-be consumed by the protected broker with the scoped catalog. Provider local
-consent and the protected one-attempt launcher are prerequisites for actual
-execution. The offline score verification command requires the
+be consumed by the protected broker with the scoped catalog. Windows and
+macOS read providers use the existing host authority with
+`mt01-ui-qualification-read-v1` permissions. A QA APK built with
+`-RegisteredUiReads` exposes its own local consent. The Android listener
+limits that grant to the registered 105 reads and 1,754,112 wire bytes, and
+records consumption before opening its listener. Application Stop and
+revocation use the existing service controls. The MSI one-attempt launcher
+and real UI measurements are prerequisites for qualification. The offline
+score verification command requires the
 registered `ui-catalog.json` for this selection and checks all 32 source pages
 and 128 CUDA scores against the closed reference.
 

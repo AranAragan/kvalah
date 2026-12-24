@@ -1,5 +1,5 @@
 param([string]$Root,[string]$Project,[string]$Sdk,[string]$Msi,[string]$Name,[string]$ArmSha,
-      [string]$CampaignCold,[string]$CampaignVerified)
+      [string]$CampaignCold,[string]$CampaignVerified,[string]$RegisteredUiReads)
 $ErrorActionPreference='Stop'
 if($Name -notmatch '^apk-[a-z]{1,6}$' -or $Msi -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' -or [IPAddress]::Parse($Msi).ToString() -ne $Msi){throw 'invalid build data'}
 $buildTools="$Sdk/build-tools/35.0.0"
@@ -22,12 +22,16 @@ New-Item -ItemType Directory "$work/classes","$work/lib/arm64-v8a","$work/dex"|O
 Push-Location $work
 try {
  if([bool]$CampaignCold -ne [bool]$CampaignVerified){throw 'Both frozen campaign assets are required'}
+ if($CampaignCold -or $RegisteredUiReads){New-Item -ItemType Directory -Path "$work/assets" | Out-Null}
  if($CampaignCold){
-  New-Item -ItemType Directory -Path "$work/assets" | Out-Null
   foreach($asset in @(@($CampaignCold,'0'),@($CampaignVerified,'512'))){
    if((Get-Item -LiteralPath $asset[0]).Length -gt 48KB){throw 'Campaign asset exceeds its bound'}
    Copy-Item -LiteralPath $asset[0] -Destination "$work/assets/mt013-reads-$($asset[1]).json"
   }
+ }
+ if($RegisteredUiReads){
+  if((Get-Item -LiteralPath $RegisteredUiReads).Length -gt 8192){throw 'UI asset exceeds its bound'}
+  Copy-Item -LiteralPath $RegisteredUiReads -Destination "$work/assets/mt013-ui-s21-reads.json"
  }
  $text='package lab.kvalah.mt01; final class Enrollment {static final String PEER="'+$Msi+'", PIN="'+$pin+'", CONTEXT="'+$context+'";}'
  [IO.File]::WriteAllText("$work/Enrollment.java",$text)
