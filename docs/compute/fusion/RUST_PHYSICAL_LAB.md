@@ -446,8 +446,11 @@ the isolated fixture and contributes zero physical quota credit. The wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with
 the live owner's remaining limit before requesting consent. Settlement uses
-actual transport bytes. The UI timing command derives a necessary scheduling bound
-from a previously signed scoring receipt. The UI plan check re-derives only
+actual transport bytes. The UI timing command derives a scheduling bound
+from a previously signed scoring receipt. It also reports how many consecutive
+250 ms ticks fit for any single phase of the grid with zero input and render
+delay. This ideal count describes the signed intervals in the receipt.
+The UI plan check re-derives only
 the registered subset and checks its page digests and planned network bounds
 before any new measurement. Staging writes the selected row bytes, the
 scoped page catalog and the exact cold read sequence for each participant.
@@ -457,7 +460,9 @@ allowances. The native scorer binding checks the exact registered source
 indices, row identities, page digests and byte counts against the scoped
 catalog. This binding has its own format version. The short and full
 campaigns retain their existing bindings. Actual execution requires the
-separate protected grant.
+separate protected grant. The offline score verification command requires the
+registered `ui-catalog.json` for this selection and checks all 32 source pages
+and 128 CUDA scores against the closed reference.
 
 The protected Desktop starts the page broker in its pre-provisioned
 AppContainer. It checks the pinned image and token, supplies zero inherited

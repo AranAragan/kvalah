@@ -1,13 +1,9 @@
 use super::*;
 use kvalah_memory_lab::short_campaign::{
-    SCORE_REFERENCE as REFERENCE, ScoredRows, frozen_logits, frozen_score_reference,
+    SCORE_REFERENCE as REFERENCE, ScoredRows, frozen_logits, frozen_score_reference, receipt_format,
 };
 use serde::Serialize;
 
-const OBSERVED: &str = "kvalah.mt012.short-observed/1";
-const ACCEPTED: &str = "kvalah.mt012.short-accepted/1";
-const CAMPAIGN_OBSERVED: &str = "kvalah.mt013.campaign-observed/1";
-const CAMPAIGN_ACCEPTED: &str = "kvalah.mt013.campaign-accepted/1";
 const MAX_RECEIPT: u64 = 32768;
 
 #[derive(Deserialize)]
@@ -92,6 +88,7 @@ fn name(selection: Selection, stage: &str, generation: &str) -> io::Result<Strin
     )?;
     let prefix = match selection {
         Selection::ScoreFour => "mt013-campaign",
+        Selection::ScoreUiQualificationV1 => "mt013-ui-qualification",
         Selection::ScoreShortCacheV1 => "mt013-cache-qualification",
         _ => "mt012-short",
     };
@@ -99,21 +96,10 @@ fn name(selection: Selection, stage: &str, generation: &str) -> io::Result<Strin
 }
 
 fn receipt_limit(selection: Selection) -> u64 {
-    if selection.is_campaign() {
+    if selection.catalog_file().is_some() {
         512 * 1024
     } else {
         MAX_RECEIPT
-    }
-}
-
-fn format(selection: Selection, accepted: bool) -> &'static str {
-    match (selection, accepted) {
-        (Selection::ScoreShortCacheV1, false) => "kvalah.mt013.cache-qualification-observed/1",
-        (Selection::ScoreShortCacheV1, true) => "kvalah.mt013.cache-qualification-accepted/1",
-        (Selection::ScoreFour, false) => CAMPAIGN_OBSERVED,
-        (Selection::ScoreFour, true) => CAMPAIGN_ACCEPTED,
-        (_, false) => OBSERVED,
-        (_, true) => ACCEPTED,
     }
 }
 
@@ -121,7 +107,7 @@ fn decode(raw: &[u8], selection: Selection, accepted: bool) -> io::Result<Receip
     let receipt: Receipt = serde_json::from_slice(raw)?;
     ensure(
         receipt.binding.selection == selection
-            && receipt.format == format(selection, accepted)
+            && receipt.format == receipt_format(selection, accepted)
             && receipt.reference == REFERENCE
             && receipt.scored.rows.len() == receipt.binding.selection.indices().len()
             && receipt.scored.pid > 0
@@ -249,7 +235,7 @@ pub(in super::super) fn write_scored(
     let seal = page_seal(profile, binding.selection)?;
     let key = name(binding.selection, "observed", &binding.generation)?;
     let receipt = Receipt {
-        format: format(binding.selection, false).into(),
+        format: receipt_format(binding.selection, false).into(),
         binding,
         reference: REFERENCE.into(),
         page_seal: lab::digest(&seal),
@@ -276,7 +262,7 @@ fn page_seal(profile: &Directory, selection: Selection) -> io::Result<Vec<u8>> {
     profile
         .read(
             "short-pages-sealed.json",
-            if selection.is_campaign() {
+            if selection.catalog_file().is_some() {
                 CAMPAIGN_PROOF_LIMIT
             } else {
                 MAX_PROOF
@@ -310,7 +296,7 @@ pub(in super::super) fn publish(
         .ok_or_else(invalid)?;
     let mut record = decode(&raw, binding.selection, false)?;
     current(profile, binding, &record)?;
-    record.format = format(binding.selection, true).into();
+    record.format = receipt_format(binding.selection, true).into();
     record.accepted_at = Some(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -342,7 +328,7 @@ pub(in super::super) fn replay(
     let record = decode(&raw, binding.selection, true)?;
     current(profile, binding, &record)?;
     Ok(Some(json!({
-        "format": format(binding.selection,true),
+        "format": receipt_format(binding.selection,true),
         "generation": binding.generation,
         "sha256": lab::digest(&raw),
         "row_count": record.scored.rows.len(),

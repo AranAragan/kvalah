@@ -25,7 +25,12 @@ pub(super) struct SignedPageProof {
 pub fn verify_page_proof(cert: &[u8], bytes: &[u8]) -> io::Result<Value> {
     check(bytes.len() as u64 <= CAMPAIGN_PROOF_LIMIT)?;
     let proof: SignedPageProof = serde_json::from_slice(bytes)?;
-    check(proof.receipt["selection"] == "score-four" || bytes.len() as u64 <= SHORT_PROOF_LIMIT)?;
+    check(
+        matches!(
+            proof.receipt["selection"].as_str(),
+            Some("score-four" | crate::ui_qualification::MODE)
+        ) || bytes.len() as u64 <= SHORT_PROOF_LIMIT,
+    )?;
     let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
     check(rest.is_empty() && proof.signature.len() <= 72)?;
     UnparsedPublicKey::new(

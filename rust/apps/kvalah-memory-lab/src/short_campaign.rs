@@ -423,6 +423,24 @@ pub struct CudaDenialObservation {
     pub verified_win32_access_denials: &'static [&'static str],
 }
 
+/// Keep the persisted receipt identity shared by the supervisor and replay.
+pub fn receipt_format(selection: Selection, accepted: bool) -> &'static str {
+    match (selection, accepted) {
+        (Selection::ScoreFour, true) => "kvalah.mt013.campaign-accepted/1",
+        (Selection::ScoreFour, false) => "kvalah.mt013.campaign-observed/1",
+        (Selection::ScoreUiQualificationV1, true) => "kvalah.mt013.ui-qualification-accepted/1",
+        (Selection::ScoreUiQualificationV1, false) => "kvalah.mt013.ui-qualification-observed/1",
+        (Selection::ScoreShortCacheV1, true) => "kvalah.mt013.cache-qualification-accepted/1",
+        (Selection::ScoreShortCacheV1, false) => "kvalah.mt013.cache-qualification-observed/1",
+        (Selection::ScoreShort | Selection::ScoreShortFour, true) => {
+            "kvalah.mt012.short-accepted/1"
+        }
+        (Selection::ScoreShort | Selection::ScoreShortFour, false) => {
+            "kvalah.mt012.short-observed/1"
+        }
+    }
+}
+
 pub(crate) fn anchored_cuda_receipt(
     raw: &[u8],
     expected: &CudaReceiptAnchor,
@@ -435,16 +453,8 @@ pub(crate) fn anchored_cuda_receipt(
     let receipt: Value = serde_json::from_slice(raw)?;
     let binding = &receipt["binding"];
     let selection = serde_json::to_value(expected.selection)?;
-    let format = match expected.selection {
-        Selection::ScoreFour => "kvalah.mt013.campaign-accepted/1",
-        Selection::ScoreShortCacheV1 => "kvalah.mt013.cache-qualification-accepted/1",
-        Selection::ScoreShort | Selection::ScoreShortFour => "kvalah.mt012.short-accepted/1",
-        Selection::ScoreUiQualificationV1 => {
-            return Err(deny("UI qualification receipt is unavailable"));
-        }
-    };
     check(
-        receipt["format"] == format
+        receipt["format"] == receipt_format(expected.selection, true)
             && receipt["accepted_at"]
                 .as_u64()
                 .is_some_and(|stamp| stamp > 0)
@@ -454,6 +464,13 @@ pub(crate) fn anchored_cuda_receipt(
             && binding["desktop"] == expected.desktop
             && binding["route"] == expected.route,
     )?;
+    if expected.selection == Selection::ScoreUiQualificationV1 {
+        check(
+            binding["input"] == expected.selection.input()
+                && binding["protocol"] == crate::short_pages::PROTOCOL,
+        )?;
+        hex_id(receipt["page_seal"].as_str().ok_or_else(bad)?)?;
+    }
     let scored: ScoredRows = serde_json::from_value(receipt["scored"].clone())?;
     check(
         scored.rows.len() == expected.selection.indices().len()
@@ -490,11 +507,13 @@ pub struct UiTimingBound {
     pub required_scheduled_events: u64,
     pub minimum_scheduled_span_ns: u64,
     pub best_case_scheduled_events: u64,
+    pub zero_delay_consecutive_grid_capacity: u64,
     pub insufficient_even_with_zero_input_latency: bool,
 }
 
+const UI_STEP_NS: u64 = 250_000_000;
+
 fn ui_capacity(spans: &[(u64, u64)]) -> io::Result<(u64, u64, u64)> {
-    const STEP_NS: u64 = 250_000_000;
     let first = spans.first().ok_or_else(bad)?.0;
     let last = spans.last().ok_or_else(bad)?.1;
     check(
@@ -505,12 +524,48 @@ fn ui_capacity(spans: &[(u64, u64)]) -> io::Result<(u64, u64, u64)> {
     let span = last.checked_sub(first).ok_or_else(bad)?;
     let per_interval: u64 = spans
         .iter()
-        .map(|(start, end)| 1 + (end - start) / STEP_NS)
+        .map(|(start, end)| 1 + (end - start) / UI_STEP_NS)
         .sum();
     // A necessary bound. Separate kernel intervals may have incompatible phases
     // on the grid, and measurement uncertainty or real input latency lowers it.
-    let best_case = (1 + span / STEP_NS).min(per_interval).min(40);
+    let best_case = (1 + span / UI_STEP_NS).min(per_interval).min(40);
     Ok((work, span, best_case))
+}
+
+// Each interval's first or last eligible grid index changes only at its
+// boundary residue. Between those residues all possible phases give the same
+// answer. Count successive ticks across intervals without counting a gap.
+fn consecutive_ui_ticks(spans: &[(u64, u64)]) -> u64 {
+    let phases = std::iter::once(0).chain(
+        spans
+            .iter()
+            .flat_map(|&(start, end)| [start % UI_STEP_NS, ((end % UI_STEP_NS) + 1) % UI_STEP_NS]),
+    );
+    phases
+        .map(|phase| {
+            let mut current = None::<(u64, u64)>;
+            let mut longest = 0;
+            for (start, end) in spans {
+                let Some(end) = end.checked_sub(phase) else {
+                    continue;
+                };
+                let first = start.saturating_sub(phase).div_ceil(UI_STEP_NS);
+                let last = end / UI_STEP_NS;
+                if first > last {
+                    continue;
+                }
+                let beginning = match current {
+                    Some((beginning, end)) if first <= end + 1 => beginning,
+                    _ => first,
+                };
+                current = Some((beginning, last));
+                longest = longest.max(last - beginning + 1);
+            }
+            longest
+        })
+        .max()
+        .unwrap_or(0)
+        .min(40)
 }
 
 #[derive(Serialize)]
@@ -524,22 +579,57 @@ pub struct ScoreReproduction {
     pub quality_status: &'static str,
 }
 
-/// Verifies a short qualification against the frozen closed scores.
+/// Verifies a bounded qualification against the frozen closed scores.
 pub fn verify_qualification_scores(
     raw: &[u8],
     expected: &CudaReceiptAnchor,
     reference: &[u8],
     catalog: Option<&[u8]>,
 ) -> io::Result<ScoreReproduction> {
-    check(expected.selection.catalog_file().is_none() && expected.reference == SCORE_REFERENCE)?;
+    check(!expected.selection.is_campaign() && expected.reference == SCORE_REFERENCE)?;
     let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
-    let catalog = catalog.map(crate::campaign::catalog).transpose()?;
+    review_qualification_score_rows(expected.selection, &scored.rows, reference, catalog)?;
+    let matched_pages = scored.rows.len();
+    Ok(ScoreReproduction {
+        receipt_sha256,
+        generation: expected.generation.clone(),
+        selection: expected.selection,
+        matched_pages,
+        matched_scores: matched_pages * 4,
+        matched_choices: matched_pages,
+        quality_status: "QUALITY_GAIN_NOT_DEMONSTRATED",
+    })
+}
+
+fn review_qualification_score_rows(
+    selection: Selection,
+    rows: &[Value],
+    reference: &[u8],
+    catalog: Option<&[u8]>,
+) -> io::Result<()> {
+    check(!selection.is_campaign() && rows.len() == selection.indices().len())?;
+    let scoped = selection == Selection::ScoreUiQualificationV1;
+    let catalog = if scoped {
+        Some(crate::campaign::catalog_for(
+            selection,
+            catalog.ok_or_else(bad)?,
+        )?)
+    } else {
+        catalog.map(crate::campaign::catalog).transpose()?
+    };
     let reference = frozen_score_reference(reference)?;
-    for (ordinal, row) in scored.rows.iter().enumerate() {
-        let (source_index, digest, hits) = expected.selection.source_page(ordinal)?;
+    for (ordinal, (&index, row)) in selection.indices().iter().zip(rows).enumerate() {
+        let pinned = catalog
+            .as_ref()
+            .map(|pages| &pages[if scoped { ordinal } else { index }]);
+        let (source_index, digest, hits) = if scoped {
+            let page = pinned.ok_or_else(bad)?;
+            (page.source_index, page.sha256.as_str(), page.positions)
+        } else {
+            selection.source_page(ordinal)?
+        };
         let row_hash = row["row_hash"].as_str().ok_or_else(bad)?;
-        if let Some(catalog) = &catalog {
-            let pinned = &catalog[source_index];
+        if let Some(pinned) = pinned {
             check(pinned.row == row_hash && pinned.sha256 == digest && pinned.positions == hits)?;
         }
         let values: [f64; 4] = serde_json::from_value(row["logits"].clone())?;
@@ -554,16 +644,7 @@ pub fn verify_qualification_scores(
                 && values == frozen_logits(&reference, row_hash, hits)?,
         )?;
     }
-    let matched_pages = scored.rows.len();
-    Ok(ScoreReproduction {
-        receipt_sha256,
-        generation: expected.generation.clone(),
-        selection: expected.selection,
-        matched_pages,
-        matched_scores: matched_pages * 4,
-        matched_choices: matched_pages,
-        quality_status: "QUALITY_GAIN_NOT_DEMONSTRATED",
-    })
+    Ok(())
 }
 
 /// Computes a feasibility bound from authenticated CUDA intervals in one session.
@@ -586,6 +667,7 @@ pub fn verify_ui_timing_bound(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let (work_duration_ns, scoring_span_ns, best_case_scheduled_events) = ui_capacity(&spans)?;
+    let zero_delay_consecutive_grid_capacity = consecutive_ui_ticks(&spans);
     Ok(UiTimingBound {
         receipt_sha256,
         generation: expected.generation.clone(),
@@ -595,6 +677,7 @@ pub fn verify_ui_timing_bound(
         required_scheduled_events: 32,
         minimum_scheduled_span_ns: 7_750_000_000,
         best_case_scheduled_events,
+        zero_delay_consecutive_grid_capacity,
         insufficient_even_with_zero_input_latency: best_case_scheduled_events < 32,
     })
 }
@@ -945,6 +1028,29 @@ pub fn assess_portion(request: &Portion) -> PortionDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+
+    fn frame_signer() -> Ed25519KeyPair {
+        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap()
+    }
+
+    fn signed_test_frame(
+        signer: &Ed25519KeyPair,
+        session: &str,
+        seq: usize,
+        content: &Value,
+    ) -> Value {
+        let receipt = serde_json::to_vec(&json!({"session":session,
+            "payload":{"seq":seq,"role":"evaluate","data":content}}))
+        .unwrap();
+        json!({"key":STANDARD.encode(signer.public_key().as_ref()),
+            "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),
+            "receipt":STANDARD.encode(receipt)})
+    }
 
     #[test]
     fn ui_timing_bound_preserves_cadence_and_excludes_gaps() -> io::Result<()> {
@@ -958,6 +1064,31 @@ mod tests {
             4
         );
         assert!(ui_capacity(&[(1, 10), (7, 12)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ui_grid_requires_one_phase_and_consecutive_ticks() -> io::Result<()> {
+        let incompatible = [(1, 20_000_000), (300_000_000, 320_000_000)];
+        assert_eq!(ui_capacity(&incompatible)?.2, 2);
+        assert_eq!(consecutive_ui_ticks(&incompatible), 1);
+
+        let aligned = [
+            (1, 20_000_001),
+            (259_000_000, 271_000_000),
+            (520_000_001, 525_000_001),
+        ];
+        assert_eq!(consecutive_ui_ticks(&aligned), 3);
+        let separated = [(1, 453_000_001), (10_000_000_001, 10_453_000_001)];
+        assert_eq!(ui_capacity(&separated)?.2, 4);
+        assert_eq!(consecutive_ui_ticks(&separated), 2);
+
+        assert_eq!(consecutive_ui_ticks(&[(12, 7_750_000_012)]), 32);
+        assert_eq!(consecutive_ui_ticks(&[(12, 7_750_000_011)]), 31);
+        assert_eq!(
+            consecutive_ui_ticks(&[(u64::MAX - 10_000_000_000, u64::MAX)]),
+            40
+        );
         Ok(())
     }
 
@@ -1119,6 +1250,142 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "private registered UI page catalog and closed CUDA scores"]
+    fn registered_ui_score_review_requires_every_scoped_page_and_exact_score() -> io::Result<()> {
+        use std::{env, fs, path::PathBuf};
+        let stage = env::var_os("MT013_UI_STAGED_DIR").ok_or_else(bad)?;
+        let reference = env::var_os("MT013_UI_SCORING_REFERENCE").ok_or_else(bad)?;
+        let catalog = fs::read(PathBuf::from(stage).join(ui_qualification::CATALOG_FILE))?;
+        let reference = fs::read(reference)?;
+        let observed: Value = serde_json::from_slice(&reference)?;
+        let mode = Selection::ScoreUiQualificationV1;
+        let pages = crate::campaign::catalog_for(mode, &catalog)?;
+        let rows: Vec<_> = pages
+            .iter()
+            .enumerate()
+            .map(|(ordinal, page)| {
+                let expected = &observed[&page.row];
+                json!({
+                    "row": ordinal,
+                    "source_index": page.source_index,
+                    "row_hash": page.row,
+                    "digest": page.sha256,
+                    "hits": expected["hits"],
+                    "read_bytes": page.positions * LEN,
+                    "compute_device": "cuda:0",
+                    "page_tensor_device": "cuda:0",
+                    "logits": expected["logits"]["score-local"]
+                })
+            })
+            .collect();
+        review_qualification_score_rows(mode, &rows, &reference, Some(&catalog))?;
+        assert!(review_qualification_score_rows(mode, &rows, &reference, None).is_err());
+        assert!(
+            review_qualification_score_rows(mode, &rows[..31], &reference, Some(&catalog)).is_err()
+        );
+        assert!(
+            review_qualification_score_rows(
+                Selection::ScoreFour,
+                &rows,
+                &reference,
+                Some(&catalog)
+            )
+            .is_err()
+        );
+
+        let mut changed_catalog = catalog.clone();
+        changed_catalog.push(b' ');
+        assert!(
+            review_qualification_score_rows(mode, &rows, &reference, Some(&changed_catalog))
+                .is_err()
+        );
+        let mut changed_reference = reference.clone();
+        changed_reference.push(b' ');
+        assert!(
+            review_qualification_score_rows(mode, &rows, &changed_reference, Some(&catalog))
+                .is_err()
+        );
+        for (field, value) in [
+            ("source_index", json!(0)),
+            ("digest", json!("00".repeat(32))),
+            ("read_bytes", json!(0)),
+            ("page_tensor_device", json!("cpu")),
+        ] {
+            let mut changed = rows.clone();
+            changed[0][field] = value;
+            assert!(
+                review_qualification_score_rows(mode, &changed, &reference, Some(&catalog))
+                    .is_err()
+            );
+        }
+        let mut changed = rows;
+        let first = changed[0]["logits"][0].as_f64().ok_or_else(bad)?;
+        changed[0]["logits"][0] = json!(first + 1.0);
+        assert!(
+            review_qualification_score_rows(mode, &changed, &reference, Some(&catalog)).is_err()
+        );
+
+        // Exercise the archived receipt reader with a test-only key and
+        // projected reference rows. This never contacts the supervisor.
+        changed[0]["logits"][0] = json!(first);
+        let key = frame_signer();
+        let session = "private-ui-score-fixture";
+        let start = json!({
+            "pid":21,"index":0,"mode":mode,"data":{
+                "container":true,"capabilities":0,"access_denials":ACCESS_DENIALS
+                    .map(|role| json!({"role":role,"source":"win32","code":5}))
+            }
+        });
+        let terminal = json!({"pid":21,"steps":changed.len(),"frozen":true});
+        let mut frames = vec![signed_test_frame(&key, session, 0, &start)];
+        for (i, row) in changed.iter().enumerate() {
+            frames.push(signed_test_frame(
+                &key,
+                session,
+                i + 1,
+                &json!({"pid":21,"index":i+1,"mode":mode,"data":row}),
+            ));
+        }
+        frames.push(signed_test_frame(
+            &key,
+            session,
+            changed.len() + 1,
+            &json!({"terminal":terminal}),
+        ));
+        let mut anchor = CudaReceiptAnchor {
+            receipt_sha256: String::new(),
+            generation: "7".into(),
+            desktop: "aa".repeat(32),
+            route: "bb".repeat(32),
+            selection: mode,
+            reference: SCORE_REFERENCE.into(),
+            frame_key: STANDARD.encode(key.public_key().as_ref()),
+        };
+        let receipt = json!({
+            "format":receipt_format(mode, true), "reference":SCORE_REFERENCE,
+            "page_seal":"cc".repeat(32), "accepted_at":1,
+            "binding":{"generation":anchor.generation,"desktop":anchor.desktop,"route":anchor.route,
+                "selection":mode,"input":mode.input(),"protocol":crate::short_pages::PROTOCOL},
+            "scored":{"session":session,"pid":21,"rows":changed,"terminal":terminal,"frames":frames}
+        });
+        let raw = serde_json::to_vec(&receipt)?;
+        anchor.receipt_sha256 = hex(&hash(&raw));
+        let result = verify_qualification_scores(&raw, &anchor, &reference, Some(&catalog))?;
+        assert_eq!((result.matched_pages, result.matched_scores), (32, 128));
+        let mut other = receipt.clone();
+        other["format"] = json!(receipt_format(Selection::ScoreFour, true));
+        let raw = serde_json::to_vec(&other)?;
+        anchor.receipt_sha256 = hex(&hash(&raw));
+        assert!(verify_qualification_scores(&raw, &anchor, &reference, Some(&catalog)).is_err());
+        let mut other = receipt;
+        other["binding"]["input"] = json!(Selection::ScoreShort.input());
+        let raw = serde_json::to_vec(&other)?;
+        anchor.receipt_sha256 = hex(&hash(&raw));
+        assert!(verify_qualification_scores(&raw, &anchor, &reference, Some(&catalog)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn bind_rejects_a_swapped_or_non_finite_page_and_grants_nothing() {
         let ids = objects();
         let proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1197,10 +1464,6 @@ mod tests {
 
     #[test]
     fn verified_delivery_needs_observed_scores_and_a_closing_frame() {
-        use ring::{
-            rand::SystemRandom,
-            signature::{Ed25519KeyPair, KeyPair},
-        };
         let ids = objects();
         let mut proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
         for item in proof["pages"][0]["positions"].as_array_mut().unwrap() {
@@ -1235,16 +1498,8 @@ mod tests {
         }});
         let end = json!({"terminal":{"frozen":true,"pid":21,"steps":1,
             "outputs":{"predictions.json":"ee".repeat(32)}}});
-        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let signer = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
-        let signed = |seq: usize, content: &Value| {
-            let receipt = serde_json::to_vec(&json!({"session":"stream",
-                "payload":{"seq":seq,"role":"evaluate","data":content}}))
-            .unwrap();
-            json!({"key":STANDARD.encode(signer.public_key().as_ref()),
-                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),
-                "receipt":STANDARD.encode(receipt)})
-        };
+        let signer = frame_signer();
+        let signed = |seq, content: &Value| signed_test_frame(&signer, "stream", seq, content);
         assert!(trial.observe(2, "stream", &end).is_err());
         assert!(trial.observe(1, "other", &result).is_err());
         let mut bad = result.clone();
