@@ -391,11 +391,13 @@ fn stop(value: &Value) -> Check {
             ensure(
                 all_times(&[
                     &trace["kernel_at_ms"],
+                    &trace["phase_ms"],
                     &trace["stop_ms"],
                     &trace["kernel_done_ms"],
+                    &trace["quiescent_ms"],
                 ]) && trace["kernel_at_ms"] != trace["stop_ms"]
                     && trace["stop_ms"] != trace["kernel_done_ms"],
-                "Stop did not occur during actual execution",
+                "Stop execution interval does not enclose the phase and end by quiescence",
             )?;
         }
     }
@@ -556,6 +558,35 @@ mod tests {
                 .map(|(name, value)| (name.into(), value.to_string().repeat(64)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn executing_stop_requires_an_active_kernel_and_a_quiescent_exit() {
+        let attempts: Vec<_> = STOP_PHASES
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, phase)| {
+                let generation = (ordinal + 1).to_string();
+                json!({
+                    "phase": phase, "generation": generation, "terminal_generation": generation,
+                    "next_generation": (ordinal + 11).to_string(),
+                    "phase_ms": 100, "stop_ms": 104, "ack_ms": 105, "terminal_ms": 106,
+                    "quiescent_ms": 108, "settled_ms": 109, "release_ms": 110, "readmit_ms": 111,
+                    "stop_exit": 0, "result_commits": 0,
+                    "kernel_at_ms": 99, "kernel_done_ms": 106,
+                })
+            })
+            .collect();
+        let valid = json!({ "attempts": attempts });
+        assert!(stop(&valid).is_ok());
+        let mut accepted_too_early = valid.clone();
+        accepted_too_early["attempts"][4]["kernel_at_ms"] = json!(101);
+        let mut still_running = valid;
+        still_running["attempts"][4]["kernel_done_ms"] = json!(109);
+        assert!(
+            stop(&accepted_too_early).is_err() && stop(&still_running).is_err(),
+            "an executing observation outside the kernel or kernel work after Job quiescence must be rejected"
+        );
     }
 
     #[test]
