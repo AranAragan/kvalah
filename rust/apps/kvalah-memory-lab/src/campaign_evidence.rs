@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const TARGET: &str = "8cc93096b735177e6226dc308bd52623e30cef194ea739e52e855f3f257375e5";
+pub const MT_COMPATIBILITY_PARENT: &str = "6f5a309e41b1094f004c5987243c2198d3a617a8";
+pub const NATIVE_COMPATIBILITY_PARENT: &str = "1174b35f88b1a908d39f987961ecfc78605efa30";
 const DENIALS: [&str; 4] = [
     "full_source",
     "alternate_path",
@@ -106,10 +108,6 @@ fn hex_width(value: &str, width: usize) -> bool {
 
 fn digest(value: &Value) -> bool {
     value.as_str().is_some_and(|s| hex_width(s, 64))
-}
-
-fn git_id(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| hex_width(s, 40))
 }
 
 fn count(value: &Value) -> Option<u64> {
@@ -418,8 +416,8 @@ fn stop(value: &Value) -> Check {
 
 fn compatibility(value: &Value, anchors: &Anchors) -> Check {
     ensure(
-        git_id(&value["parent_mt"])
-            && git_id(&value["parent_ne"])
+        value["parent_mt"] == MT_COMPATIBILITY_PARENT
+            && value["parent_ne"] == NATIVE_COMPATIBILITY_PARENT
             && value["test_tree"] == anchors.scope.tree
             && value["platforms"] == serde_json::json!(["linux-x64", "macos-arm64", "windows-x64"])
             && positive(&value["fixture"]["signed_inputs"])
@@ -604,6 +602,28 @@ mod tests {
                 .zip(['a', 'b', 'c'])
                 .map(|(name, value)| (name.into(), value.to_string().repeat(64)))
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn compatibility_preserves_the_registered_mt_and_native_parents() {
+        let anchors = anchors();
+        let document = json!({
+            "parent_mt": MT_COMPATIBILITY_PARENT,
+            "parent_ne": NATIVE_COMPATIBILITY_PARENT,
+            "test_tree": anchors.scope.tree,
+            "platforms": ["linux-x64", "macos-arm64", "windows-x64"],
+            "fixture": {"signed_inputs": 45, "terminal_exit": 0, "corrupt_copy_exit": 1}
+        });
+        assert!(compatibility(&document, &anchors).is_ok());
+        for (field, replacement) in [
+            ("parent_mt", NATIVE_COMPATIBILITY_PARENT),
+            ("parent_ne", MT_COMPATIBILITY_PARENT),
+            ("test_tree", MT_COMPATIBILITY_PARENT),
+        ] {
+            let mut altered = document.clone();
+            altered[field] = replacement.into();
+            assert!(compatibility(&altered, &anchors).is_err());
         }
     }
 

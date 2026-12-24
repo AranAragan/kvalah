@@ -15,6 +15,7 @@ pub mod campaign_readiness;
 pub mod ci_evidence;
 pub mod ci_topology;
 pub mod cuda_evidence;
+mod fixture_replay;
 mod fragment;
 mod identity;
 pub mod isolation_chain;
@@ -826,6 +827,11 @@ mod android_stop_tests {
 
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [flag, fixture, expected, cache] = args.as_slice()
+        && flag == "verify-fragment-fixture"
+    {
+        return fixture_replay::command(Path::new(fixture), expected, Path::new(cache));
+    }
     if args.as_slice() == ["android-quota-account"] {
         return android_quota::command();
     }

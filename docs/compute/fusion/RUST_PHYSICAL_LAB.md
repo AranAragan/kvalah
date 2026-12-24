@@ -504,6 +504,13 @@ The first persisted ingress and acknowledgement times must match the Stop
 row. Trigger, terminal state, settlement and release require their own
 observations.
 
+The closed fragment regression is available as
+`kvalah-memory-lab verify-fragment-fixture <fp16> <external-sha256> <new-private-cache>`.
+Run the release binary against the original fragment and a separately
+corrupted copy with the same independently pinned digest. The original
+exercises the on-disk store, retry and corruption check. An input with the
+wrong digest is refused before the cache directory is created.
+
 The quota calibration exercises the ledger with an isolated clock and
 disposable files. The optional output directory retains the eight primary
 ledger snapshots. The review command verifies their externally pinned
