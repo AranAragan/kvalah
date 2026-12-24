@@ -16,6 +16,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/2\0";
 const OBSERVATION: &[u8] = b"KVALAH/MT01/current-readiness/1\0";
 const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/1\0";
+const UI_MOBILE_START: &[u8] = b"KVALAH/MT013/ui-mobile-start/1\0";
 pub(crate) const ANDROID_WIRE_TRACE: &[u8] = b"KVALAH/MT013/android-wire-trace/1\0";
 pub const PROTOCOL_DOCUMENT: &str =
     "057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff";
@@ -63,6 +64,17 @@ pub struct MobileStart {
     pub expires_ms: u64,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiMobileStart {
+    pub scope: String,
+    pub generation: String,
+    pub read_grant: String,
+    pub expires_ms: u64,
+    pub issued_ms: u64,
+    pub fresh_until_ms: u64,
+}
+
 pub(super) fn sign_payload(
     domain: &[u8],
     payload: &impl Serialize,
@@ -94,6 +106,25 @@ pub fn mobile_start(raw: &[u8], pin: &str) -> io::Result<MobileStart> {
         pin,
         MOBILE_START,
     )?)?)
+}
+
+/// A qualification token authorizes its own start boundary only while the
+/// observations used to issue it are still fresh.
+pub fn ui_mobile_start(raw: &[u8], pin: &str, now_ms: u64) -> io::Result<UiMobileStart> {
+    let seal: Signed = serde_json::from_slice(raw)?;
+    let start: UiMobileStart =
+        serde_json::from_slice(&signed_payload(&seal, pin, UI_MOBILE_START)?)?;
+    check(
+        valid_generation(&start.generation)
+            && start.issued_ms <= now_ms
+            && now_ms <= start.fresh_until_ms
+            && start.fresh_until_ms - start.issued_ms <= 5000
+            && start.fresh_until_ms < start.expires_ms,
+    )?;
+    for value in [&start.scope, &start.read_grant] {
+        check(hex(&parse_id(value)?) == *value)?;
+    }
+    Ok(start)
 }
 
 fn decode(value: &str, max: usize) -> io::Result<Vec<u8>> {
@@ -520,6 +551,40 @@ mod tests {
         assert!(approved_evidence(&forged, &trusted, now_ms).is_err());
         assert!(approved_evidence(&good, &trusted, approval.expires_ms).is_err());
         assert!(approved_evidence(&good, &trusted, now_ms - 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn phone_ui_token_requires_its_own_domain_and_current_observations() -> io::Result<()> {
+        let (certificate, signer) = signing_key()?;
+        let (foreign, _) = signing_key()?;
+        let pin = hex(&hash(&certificate));
+        let start = UiMobileStart {
+            scope: "4".repeat(64),
+            generation: "21".into(),
+            read_grant: "5".repeat(64),
+            expires_ms: 90_000,
+            issued_ms: 13_000,
+            fresh_until_ms: 17_000,
+        };
+        let encode = |domain, start: &UiMobileStart| {
+            serde_json::to_vec(&signed(domain, start, &certificate, &signer)?)
+                .map_err(io::Error::from)
+        };
+        let good = encode(UI_MOBILE_START, &start)?;
+        assert_eq!(ui_mobile_start(&good, &pin, 13_000)?.scope, start.scope);
+        assert_eq!(ui_mobile_start(&good, &pin, 17_000)?.generation, "21");
+        assert!(ui_mobile_start(&good, &pin, 17_001).is_err());
+        assert!(ui_mobile_start(&good, &pin, 12_999).is_err());
+        assert!(ui_mobile_start(&good, &hex(&hash(&foreign)), 14_000).is_err());
+        assert!(mobile_start(&good, &pin).is_err());
+        let wrong_domain = encode(MOBILE_START, &start)?;
+        assert!(ui_mobile_start(&wrong_domain, &pin, 14_000).is_err());
+        let too_long = UiMobileStart {
+            fresh_until_ms: 18_001,
+            ..start
+        };
+        assert!(ui_mobile_start(&encode(UI_MOBILE_START, &too_long)?, &pin, 14_000).is_err());
         Ok(())
     }
 

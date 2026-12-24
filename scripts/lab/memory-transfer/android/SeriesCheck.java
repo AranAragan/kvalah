@@ -74,12 +74,14 @@ public final class SeriesCheck {
         s.arm(e,w,ui);
         expect(!s.take(first,null,0,e,w));
         expect(!s.take(first,null,0,e,w,cache));
-        expect(!s.take(first,scope,w+900000,e,w,ui));
-        expect(!s.take("0000000000000000",null,0,e,w,ui));
-        expect(s.take(first,null,0,e,w,ui));
+        expect(!s.take(first,null,0,e,w,ui));
+        expect(!s.take(first,scope,w+900001,e,w,ui));
+        expect(!s.take(first,scope,w,e,w,ui));
+        expect(!s.take("0000000000000000",scope,w+900000,e,w,ui));
+        expect(s.take(first,scope,w+900000,e,w,ui));
         expect(!s.accept(first,e,w,cache));
         expect(s.accept(first,e,w,ui));
-        expect(!s.take("0011223344556678",null,0,e,w,ui));
+        expect(!s.take("0011223344556678","a".repeat(64),w+900000,e,w,ui));
         s.revoke();
         expect(!s.accept(first,e,w,ui));
         System.out.println("Series checks passed: " + checks);

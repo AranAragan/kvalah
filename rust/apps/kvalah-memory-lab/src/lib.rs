@@ -825,14 +825,25 @@ mod android_stop_tests {
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(target_os = "android")]
-    if args.as_slice() == ["campaign-mobile-ready"] {
-        return android_campaign::ready();
-    }
-    #[cfg(target_os = "android")]
-    if let [flag, pin, limit] = args.as_slice()
-        && flag == "campaign-mobile-check"
     {
-        return android_campaign::check_start(pin, limit.parse().map_err(|_| bad())?);
+        use android_campaign::Purpose::{Campaign, UiQualification};
+        match args.as_slice() {
+            [flag] if flag == "campaign-mobile-ready" => return android_campaign::ready(Campaign),
+            [flag] if flag == "ui-mobile-ready" => return android_campaign::ready(UiQualification),
+            [flag, pin, limit] if flag == "campaign-mobile-check" || flag == "ui-mobile-check" => {
+                let purpose = if flag == "ui-mobile-check" {
+                    UiQualification
+                } else {
+                    Campaign
+                };
+                return android_campaign::check_start(
+                    purpose,
+                    pin,
+                    limit.parse().map_err(|_| bad())?,
+                );
+            }
+            _ => {}
+        }
     }
     #[cfg(windows)]
     if args.as_slice() == ["assemble-short"] {
@@ -920,7 +931,11 @@ pub fn cli() -> io::Result<()> {
         let quota = WireQuota::new(maximum)?;
         #[cfg(target_os = "android")]
         let prepared = if mode == "serve-campaign" {
-            Some(android_campaign::consume(pin, maximum)?)
+            Some(android_campaign::consume(
+                android_campaign::Purpose::Campaign,
+                pin,
+                maximum,
+            )?)
         } else if mode == "serve-short-read" {
             let raw = read_limited(Path::new("mt013-short-reads.json"), 2048)?;
             let grant = fragment::phone_short_grant(&raw, maximum)?;
@@ -936,15 +951,11 @@ pub fn cli() -> io::Result<()> {
             used.sync_all()?;
             Some((grant, Instant::now() + Duration::from_secs(900)))
         } else if mode == "serve-ui-qualification" {
-            let raw = read_limited(Path::new("mt013-ui-qualification.json"), 8192)?;
-            let grant = fragment::phone_ui_qualification(&raw, maximum)?;
-            let mut used = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open("mt013-ui-qualification-used-v1")?;
-            used.write_all(grant.subject()?.as_bytes())?;
-            used.sync_all()?;
-            Some((grant, Instant::now() + Duration::from_secs(900)))
+            Some(android_campaign::consume(
+                android_campaign::Purpose::UiQualification,
+                pin,
+                maximum,
+            )?)
         } else {
             None
         };

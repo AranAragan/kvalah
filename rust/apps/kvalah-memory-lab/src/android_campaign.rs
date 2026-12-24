@@ -1,6 +1,6 @@
 //! A pending handset consent cannot open a socket before the enrolled MSI approves it.
 use crate::{
-    CampaignReads, Identity, ReadGrant, bad,
+    Identity, ReadGrant, bad,
     campaign_readiness::{self, Device, LocalObservation},
     check, hash, hex, planned_wire_window, read_limited,
     short_pages::Role,
@@ -21,9 +21,38 @@ use std::{
 struct Pending {
     scope: String,
     generation: String,
-    grant: CampaignReads,
+    grant: ReadGrant,
     expires_ms: u64,
     remaining_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Purpose {
+    Campaign,
+    UiQualification,
+}
+
+impl Purpose {
+    fn pending(self) -> &'static str {
+        match self {
+            Self::Campaign => "mt013-armed.json",
+            Self::UiQualification => "mt013-ui-armed.json",
+        }
+    }
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::Campaign => "mt013-start.json",
+            Self::UiQualification => "mt013-ui-start.json",
+        }
+    }
+
+    fn consumption(self, generation: &str) -> String {
+        match self {
+            Self::Campaign => format!("mt013-consumed-{generation}"),
+            Self::UiQualification => "mt013-ui-qualification-used-v1".into(),
+        }
+    }
 }
 
 fn now_ms() -> io::Result<u64> {
@@ -98,36 +127,37 @@ impl WireTrace {
     }
 }
 
-fn pending() -> io::Result<(Pending, u64)> {
+fn pending(purpose: Purpose) -> io::Result<(Pending, u64)> {
     let doc: Pending =
-        serde_json::from_slice(&read_limited(Path::new("mt013-armed.json"), 48 * 1024)?)?;
+        serde_json::from_slice(&read_limited(Path::new(purpose.pending()), 48 * 1024)?)?;
     let now = now_ms()?;
     check(doc.expires_ms > now && doc.expires_ms - now <= 900_000)?;
     check(
-        doc.grant.role == Role::S21
-            && doc
-                .generation
-                .parse::<u64>()
-                .is_ok_and(|value| value != 0 && value.to_string() == doc.generation),
+        doc.generation
+            .parse::<u64>()
+            .is_ok_and(|value| value != 0 && value.to_string() == doc.generation),
     )?;
-    ReadGrant::Campaign(doc.grant.clone()).validate()?;
-    let limit = planned_wire_window(u32::try_from(doc.grant.reads.len() + 1).map_err(|_| bad())?)?;
+    let limit =
+        planned_wire_window(u32::try_from(doc.grant.reads().len() + 1).map_err(|_| bad())?)?;
+    match (purpose, &doc.grant) {
+        (Purpose::Campaign, ReadGrant::Campaign(grant)) if grant.role == Role::S21 => {
+            doc.grant.validate()?;
+        }
+        (Purpose::UiQualification, grant) => crate::fragment::phone_ui_qualification(grant, limit)?,
+        _ => return Err(bad()),
+    }
     check(doc.remaining_bytes >= limit)?;
     Ok((doc, limit))
 }
 
-fn consumed(generation: &str) -> String {
-    format!("mt013-consumed-{generation}")
-}
-
-pub(super) fn ready() -> io::Result<()> {
-    let (doc, limit) = pending()?;
-    check(!Path::new(&consumed(&doc.generation)).try_exists()?)?;
+pub(super) fn ready(purpose: Purpose) -> io::Result<()> {
+    let (doc, limit) = pending(purpose)?;
+    check(!Path::new(&purpose.consumption(&doc.generation)).try_exists()?)?;
     let pin = hex(&hash(&Identity::load(false)?.cert));
     let binary = std::env::current_exe()?;
     check(fs::metadata(&binary)?.len() <= 64 * 1024 * 1024)?;
     let image = hex(&hash(&fs::read(binary)?));
-    let read_grant = ReadGrant::Campaign(doc.grant).subject()?;
+    let read_grant = doc.grant.subject()?;
     let proof = campaign_readiness::sign_local_observation(LocalObservation {
         role: Role::S21,
         scope: &doc.scope,
@@ -147,38 +177,61 @@ pub(super) fn ready() -> io::Result<()> {
     output.write_all(b"\n")
 }
 
-fn authorized(msi_pin: &str, reservation: u64) -> io::Result<(Pending, Instant)> {
-    let (doc, limit) = pending()?;
+fn authorized(purpose: Purpose, msi_pin: &str, reservation: u64) -> io::Result<(Pending, Instant)> {
+    let (doc, limit) = pending(purpose)?;
     check(reservation == limit)?;
-    let grant = ReadGrant::Campaign(doc.grant.clone());
-    let bytes = read_limited(Path::new("mt013-start.json"), 8192)?;
-    let start = campaign_readiness::mobile_start(&bytes, msi_pin)?;
+    let grant = doc.grant.subject()?;
+    let bytes = read_limited(Path::new(purpose.token()), 8192)?;
     let now = now_ms()?;
+    let (scope, generation, subject, expires_ms) = match purpose {
+        Purpose::Campaign => {
+            let start = campaign_readiness::mobile_start(&bytes, msi_pin)?;
+            (
+                start.scope,
+                start.generation,
+                start.read_grant,
+                start.expires_ms,
+            )
+        }
+        Purpose::UiQualification => {
+            let start = campaign_readiness::ui_mobile_start(&bytes, msi_pin, now)?;
+            (
+                start.scope,
+                start.generation,
+                start.read_grant,
+                start.expires_ms,
+            )
+        }
+    };
     check(
-        start.scope == doc.scope
-            && start.generation == doc.generation
-            && start.read_grant == grant.subject()?
-            && start.expires_ms <= doc.expires_ms
-            && start.expires_ms > now,
+        scope == doc.scope
+            && generation == doc.generation
+            && subject == grant
+            && expires_ms <= doc.expires_ms
+            && expires_ms > now,
     )?;
     Ok((
         doc,
-        Instant::now() + Duration::from_millis(start.expires_ms - now),
+        Instant::now() + Duration::from_millis(expires_ms - now),
     ))
 }
 
-pub(super) fn check_start(msi_pin: &str, reservation: u64) -> io::Result<()> {
-    let (doc, _) = authorized(msi_pin, reservation)?;
-    check(!Path::new(&consumed(&doc.generation)).try_exists()?)
+pub(super) fn check_start(purpose: Purpose, msi_pin: &str, reservation: u64) -> io::Result<()> {
+    let (doc, _) = authorized(purpose, msi_pin, reservation)?;
+    check(!Path::new(&purpose.consumption(&doc.generation)).try_exists()?)
 }
 
-pub(super) fn consume(msi_pin: &str, reservation: u64) -> io::Result<(ReadGrant, Instant)> {
-    let (doc, expiry) = authorized(msi_pin, reservation)?;
+pub(super) fn consume(
+    purpose: Purpose,
+    msi_pin: &str,
+    reservation: u64,
+) -> io::Result<(ReadGrant, Instant)> {
+    let (doc, expiry) = authorized(purpose, msi_pin, reservation)?;
     let mut marker = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(consumed(&doc.generation))?;
+        .open(purpose.consumption(&doc.generation))?;
     marker.write_all(doc.scope.as_bytes())?;
     marker.sync_all()?;
-    Ok((ReadGrant::Campaign(doc.grant), expiry))
+    Ok((doc.grant, expiry))
 }

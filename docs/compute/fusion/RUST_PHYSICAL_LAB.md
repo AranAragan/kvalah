@@ -556,8 +556,12 @@ own host-anchored UI read grants.
 `--memory-ui-qualification-review-readiness` checks four signed
 `ui-readiness-<role>.json` envelopes against the route, exact wire
 reservations and the five-second freshness window. It produces a read-only
-review. A signed readiness producer in the handset UI service and the
-protected one-attempt launch path are still required.
+review. The handset's `prepare-ui` operation consumes its in-memory consent
+slot and returns a signed observation before opening a listener. The
+`start-ui` operation verifies the UI-specific MSI signature and observation
+deadline again inside the native endpoint. It consumes the persisted
+qualification marker before opening the listener. Issuing this start proof
+remains part of the protected one-attempt MSI launch path.
 
 The protected Desktop starts the page broker in its pre-provisioned
 AppContainer. It checks the pinned image and token, supplies zero inherited
