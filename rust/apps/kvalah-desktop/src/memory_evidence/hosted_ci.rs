@@ -1,5 +1,5 @@
 //! Entry points for the operator's offline Hosted CI collection.
-use super::{DOCUMENT_LIMIT, hosted_log, read_member, write_member};
+use super::{DOCUMENT_LIMIT, hosted_artifact_inventory, hosted_log, read_member, write_member};
 use kvalah_memory_lab::ci_evidence::{self, collection};
 use kvalah_storage::Directory;
 use std::{ffi::OsString, io, path::Path};
@@ -85,7 +85,14 @@ pub(crate) fn stage_input(mut args: impl Iterator<Item = OsString>) -> io::Resul
         ));
     };
     let scope = serde_json::from_slice(&read_member(Path::new(&scope), 16 * 1024)?)?;
-    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let anchors: ci_evidence::Anchors =
+        serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    if anchors.artifact_inventories.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "independent CI artifact inventory pins missing",
+        ));
+    }
     let evidence = Directory::open(Path::new(&evidence)).map_err(io::Error::other)?;
     let read = |name| {
         evidence
@@ -101,9 +108,17 @@ pub(crate) fn stage_input(mut args: impl Iterator<Item = OsString>) -> io::Resul
     let ledger = read("ci-ledger.json")?;
     let checkouts = read("ci-checkouts.json")?;
     let logs = evidence.child("ci-logs", false).map_err(io::Error::other)?;
-    let document = ci_evidence::stage_document(&ledger, &checkouts, &anchors, &scope, |id| {
-        hosted_log(&logs, id)
-    })?;
+    let artifacts = evidence
+        .child("ci-artifacts", false)
+        .map_err(io::Error::other)?;
+    let document = ci_evidence::stage_document(
+        &ledger,
+        &checkouts,
+        &anchors,
+        &scope,
+        |job| hosted_log(&logs, job),
+        |run| hosted_artifact_inventory(&artifacts, run),
+    )?;
     let bytes = serde_json::to_vec_pretty(&document)?;
     evidence
         .create("ci.json", &bytes)

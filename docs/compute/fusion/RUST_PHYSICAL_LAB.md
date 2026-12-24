@@ -70,9 +70,14 @@ the original execution ID and attempt only after the runner, timestamps,
 checkout, steps and full log match.
 To stage the CI intake document, place the raw ledger and separate checkout
 observations in the evidence directory as `ci-ledger.json` and
-`ci-checkouts.json`. Keep the original logs in `ci-logs/<job-id>.log`. Pass
-the candidate `Scope` and the independently pinned CI anchors explicitly.
-Rust creates `ci.json` after all 19 checks and their logs pass review.
+`ci-checkouts.json`. Keep the original logs in `ci-logs/<job-id>.log` and
+complete GitHub artifact API responses in `ci-artifacts/<run-id>.json`.
+The external CI anchors include `artifact_inventories`, an array of
+`{"run": <run-id>, "sha256": "<digest of raw API bytes>"}` entries, one per
+workflow run. Preserve pagination and record the hashes separately from the CI
+summary. Rust creates `ci.json` after all 19 checks pass and the completed
+upload receipts agree with GitHub on run, repository, checkout, name, ID and
+digest. Artifacts from failed attempts remain in the inventory.
 
 ~~~text
 kvalah-desktop --memory-stage-hosted-ci-input <evidence-dir> <candidate-scope.json> <ci-anchors.json>
@@ -360,7 +365,7 @@ kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <externa
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
 kvalah-desktop --memory-hosted-ci-roster
 kvalah-desktop --memory-collect-hosted-ci <scope.json> <raw-github-directory> <new-ledger.json>
-kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir]
+kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir] [raw-artifact-dir]
 kvalah-desktop --memory-quota-calibration
 kvalah-desktop --memory-quota-calibration <new-private-snapshot-dir>
 kvalah-desktop --memory-review-quota-calibration <snapshot-dir> <external-anchors.json>

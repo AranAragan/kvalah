@@ -496,6 +496,17 @@ fn hosted_log(dir: &Directory, id: u64) -> io::Result<Vec<u8>> {
         })
 }
 
+fn hosted_artifact_inventory(dir: &Directory, run: u64) -> io::Result<Vec<u8>> {
+    dir.read(&format!("{run}.json"), DOCUMENT_LIMIT)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing GitHub artifact inventory for run {run}"),
+            )
+        })
+}
+
 pub(crate) fn primary_ci(
     evidence: &Directory,
     raw: Option<&[u8]>,
@@ -538,7 +549,19 @@ pub(crate) fn primary_ci(
     let report = ci_evidence::audit(&ledger, &checkout, &anchors)?;
     ci_evidence::require_complete(&report, &document["jobs"])?;
     let logs = evidence.child("ci-logs", false).map_err(io::Error::other)?;
-    ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
+    let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
+    let pins = anchors.artifact_inventories.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "independent CI artifact inventory pins missing",
+        )
+    })?;
+    let artifacts = evidence
+        .child("ci-artifacts", false)
+        .map_err(io::Error::other)?;
+    ci_evidence::artifacts::verify(&report, &verified, pins, |run| {
+        hosted_artifact_inventory(&artifacts, run)
+    })?;
     Ok(())
 }
 
@@ -653,7 +676,7 @@ fn inspect(
     ) {
         Ok(()) => Verification {
             verified: true,
-            reason: "required Hosted CI steps and checkout logs verified".into(),
+            reason: "required Hosted CI steps, checkout logs and artifact receipts verified".into(),
         },
         Err(error) => Verification {
             verified: false,
@@ -789,24 +812,40 @@ pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     let (Some(ledger), Some(checkout), Some(anchors)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::Error::other(
-            "expected CI ledger, independent checkout observations, external anchors and optional raw log directory",
+            "expected CI ledger, independent checkout observations, external anchors and optional raw log and artifact directories",
         ));
     };
     let logs = args.next();
+    let artifacts = args.next();
     if args.next().is_some() {
         return Err(io::Error::other("unexpected CI evidence argument"));
     }
     let ledger = read_member(Path::new(&ledger), DOCUMENT_LIMIT)?;
     let checkout = read_member(Path::new(&checkout), DOCUMENT_LIMIT)?;
-    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let anchors: ci_evidence::Anchors =
+        serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    if artifacts.is_some() != anchors.artifact_inventories.is_some() {
+        return Err(io::Error::other(
+            "CI artifact inventories require both external pins and a raw directory",
+        ));
+    }
     let report = ci_evidence::audit(&ledger, &checkout, &anchors)?;
     if let Some(logs) = logs {
         let logs = Directory::open(Path::new(&logs)).map_err(io::Error::other)?;
         let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
-        serde_json::to_writer_pretty(
-            &mut io::stdout().lock(),
-            &serde_json::json!({ "audit": report, "job_logs_verified": verified.jobs_verified, "log_checks": verified }),
-        )?;
+        let mut output = serde_json::json!({
+            "audit": report, "job_logs_verified": verified.jobs_verified, "log_checks": verified
+        });
+        if let Some((artifacts, pins)) = artifacts.zip(anchors.artifact_inventories.as_deref()) {
+            let directory = Directory::open(Path::new(&artifacts)).map_err(io::Error::other)?;
+            output["artifact_checks"] = serde_json::to_value(ci_evidence::artifacts::verify(
+                &report,
+                &verified,
+                pins,
+                |run| hosted_artifact_inventory(&directory, run),
+            )?)?;
+        }
+        serde_json::to_writer_pretty(&mut io::stdout().lock(), &output)?;
     } else {
         serde_json::to_writer_pretty(&mut io::stdout().lock(), &report)?;
     }

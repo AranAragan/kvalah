@@ -1,6 +1,7 @@
 //! Cross-check the operator's Hosted CI ledger against separately collected job data.
 use crate::{campaign_evidence::EXPECTED_JOBS, hash, parse_id};
 
+pub mod artifacts;
 pub mod collection;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -101,6 +102,8 @@ pub struct Anchors {
     pub tree: String,
     pub ledger_sha256: String,
     pub independent_checkout_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_inventories: Option<Vec<artifacts::RunPin>>,
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -201,8 +204,8 @@ fn carried_execution<'a>(
     })
 }
 
-fn invalid(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason)
+fn invalid(reason: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
 fn known_id(value: &str, bytes: usize) -> bool {
@@ -652,6 +655,7 @@ pub fn stage_document(
     primary: &Anchors,
     scope: &crate::campaign_evidence::Scope,
     read_log: impl FnMut(u64) -> io::Result<Vec<u8>>,
+    read_artifacts: impl FnMut(u64) -> io::Result<Vec<u8>>,
 ) -> io::Result<serde_json::Value> {
     if primary.commit != scope.commit
         || primary.tree != scope.tree
@@ -667,7 +671,10 @@ pub fn stage_document(
     }
     let audited = audit(ledger, checkouts, primary)?;
     require_all_jobs(&audited)?;
-    verify_job_logs(&audited, read_log)?;
+    let logs = verify_job_logs(&audited, read_log)?;
+    if let Some(pins) = &primary.artifact_inventories {
+        artifacts::verify(&audited, &logs, pins, read_artifacts)?;
+    }
     let jobs: Vec<_> = audited
         .jobs
         .iter()
@@ -726,10 +733,12 @@ mod tests {
         let mut jobs = Vec::<Job>::new();
         let mut observations = Vec::new();
         let mut run_ids = BTreeMap::new();
+        let mut api = BTreeMap::<u64, Vec<serde_json::Value>>::new();
         let mut artifact_id = 1;
         for (offset, &(workflow, name)) in EXPECTED_JOBS.iter().enumerate() {
             let id = offset as u64 + 1;
             let run_id = *run_ids.entry(workflow).or_insert(100 + id);
+            let uploaded = api.entry(run_id).or_default();
             let mut log = format!("[command] git log -1 --format=%H\n{}\n", scope.commit);
             let mut steps = vec![Step {
                 name: "Run actions/checkout@fixture".into(),
@@ -744,10 +753,18 @@ mod tests {
                     label
                 };
                 if label.starts_with("Upload ") || matches_step("upload-artifact", &label) {
+                    let digest = "f".repeat(64);
+                    let name = format!("item-{artifact_id}");
                     log.push_str(&format!(
-                        "0 SHA256 digest of uploaded artifact is {}\n0 Artifact item has been successfully uploaded! Artifact ID is {artifact_id}\n",
-                        "f".repeat(64),
+                        "0 SHA256 digest of uploaded artifact is {digest}\n0 Artifact {name} has been successfully uploaded! Artifact ID is {artifact_id}\n",
                     ));
+                    uploaded.push(json!({
+                        "id":artifact_id,"name":name,"size_in_bytes":1,"digest":format!("sha256:{digest}"),
+                        "workflow_run":{
+                            "id":run_id,"head_sha":scope.commit,
+                            "repository_id":artifacts::REPOSITORY,"head_repository_id":artifacts::REPOSITORY
+                        }
+                    }));
                     artifact_id += 1;
                 }
                 steps.push(Step {
@@ -788,6 +805,26 @@ mod tests {
         let checkout = serde_json::to_vec(&json!({
             "repository": "AranAragan/kvalah", "pr": 37, "head": scope.commit, "jobs": observations,
         }))?;
+        let inventories = api
+            .iter()
+            .map(|(run, artifacts)| {
+                Ok((
+                    *run,
+                    serde_json::to_vec(
+                        &json!({"total_count":artifacts.len(),"artifacts":artifacts}),
+                    )?,
+                ))
+            })
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let pins = |inventories: &BTreeMap<_, Vec<u8>>| {
+            inventories
+                .iter()
+                .map(|(&run, bytes)| artifacts::RunPin {
+                    run,
+                    sha256: crate::hex(&hash(bytes)),
+                })
+                .collect::<Vec<_>>()
+        };
         let anchors = Anchors {
             repository: "AranAragan/kvalah".into(),
             pr: 37,
@@ -795,15 +832,58 @@ mod tests {
             tree: scope.tree.clone(),
             ledger_sha256: crate::hex(&hash(&ledger)),
             independent_checkout_sha256: crate::hex(&hash(&checkout)),
+            artifact_inventories: Some(pins(&inventories)),
         };
         let read = |id| {
             logs.get(&id)
                 .cloned()
                 .ok_or_else(|| invalid("fixture log missing"))
         };
-        let mut document = stage_document(&ledger, &checkout, &anchors, &scope, read)?;
+        let read_api = |run| {
+            inventories
+                .get(&run)
+                .cloned()
+                .ok_or_else(|| invalid("fixture inventory missing"))
+        };
+        let mut document = stage_document(&ledger, &checkout, &anchors, &scope, read, read_api)?;
         let audited = audit(&ledger, &checkout, &anchors)?;
         require_complete(&audited, &document["jobs"])?;
+        let checked_logs = verify_job_logs(&audited, read)?;
+        let run_pins = anchors.artifact_inventories.as_deref().unwrap();
+        let checked_artifacts = artifacts::verify(&audited, &checked_logs, run_pins, read_api)?;
+        assert_eq!(checked_artifacts.uploads_verified, artifact_id - 1);
+        assert_eq!(checked_artifacts.other_artifacts, 0);
+        assert!(artifacts::verify(&audited, &checked_logs, &run_pins[1..], read_api).is_err());
+        let (&run, existing) = api
+            .iter()
+            .find(|(_, artifacts)| !artifacts.is_empty())
+            .unwrap();
+        for (field, changed) in [
+            ("name", json!("other name")),
+            ("digest", json!(format!("sha256:{}", "0".repeat(64)))),
+            (
+                "workflow_run",
+                json!({"id":run,"head_sha":"d".repeat(40),
+                "repository_id":artifacts::REPOSITORY,"head_repository_id":artifacts::REPOSITORY}),
+            ),
+        ] {
+            let mut changed_inventory = existing.clone();
+            changed_inventory[0][field] = changed;
+            let mut modified = inventories.clone();
+            modified.insert(
+                run,
+                serde_json::to_vec(&json!({
+                    "total_count":changed_inventory.len(),"artifacts":changed_inventory,
+                }))?,
+            );
+            assert!(
+                artifacts::verify(&audited, &checked_logs, &pins(&modified), |run| {
+                    Ok(modified[&run].clone())
+                })
+                .is_err(),
+                "{field}"
+            );
+        }
         document["jobs"][0]["run_attempt"] = json!(2);
         assert!(require_complete(&audited, &document["jobs"]).is_err());
         for job in document["jobs"].as_array_mut().unwrap() {
@@ -815,10 +895,17 @@ mod tests {
         require_complete(&audited, &document["jobs"])?;
         logs.remove(&1);
         assert!(
-            stage_document(&ledger, &checkout, &anchors, &scope, |id| logs
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| invalid("fixture log missing")))
+            stage_document(
+                &ledger,
+                &checkout,
+                &anchors,
+                &scope,
+                |id| logs
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| invalid("fixture log missing")),
+                read_api
+            )
             .is_err()
         );
         Ok(())
