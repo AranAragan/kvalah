@@ -26,6 +26,10 @@ mod query;
 mod shortcut;
 mod waker;
 mod webview;
+#[cfg(all(windows, feature = "workspace-qa"))]
+mod workspace_qa;
+#[cfg(all(windows, feature = "workspace-qa"))]
+pub use workspace_qa::{WorkspaceQaBounds, WorkspaceQaInput};
 
 // mobile shortcut is only supported on mobile platforms
 #[cfg(any(target_os = "ios", target_os = "android"))]

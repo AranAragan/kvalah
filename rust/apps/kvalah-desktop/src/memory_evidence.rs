@@ -1334,6 +1334,23 @@ pub(crate) fn wire_plan_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     Ok(())
 }
 
+pub(crate) fn ui_calibration_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let [Some(report), Some(events), Some(anchors), None] =
+        [args.next(), args.next(), args.next(), args.next()]
+    else {
+        return Err(io::Error::other(
+            "expected Dioxus calibration report, event stream and external anchors",
+        ));
+    };
+    let report = read_member(Path::new(&report), 4096)?;
+    let events = read_member(Path::new(&events), 64 * 1024)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 4096)?)?;
+    let reviewed = ui_evidence::calibration::review(&report, &events, &anchors)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &reviewed)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(measurements), Some(expected_digest)) = (args.next(), args.next()) else {
         return Err(io::Error::other(

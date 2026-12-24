@@ -6,6 +6,17 @@ license-file.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+qa-display = [
+    "windows/Win32_Graphics_Direct3D",
+    "windows/Win32_Graphics_Direct3D11",
+    "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_Graphics_Dxgi_Common",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_UI_HiDpi",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+
 [dependencies]
 zeroize = "1"
 tokio = { version = "1", features = ["net", "time"] }

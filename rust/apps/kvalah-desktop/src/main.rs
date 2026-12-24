@@ -274,6 +274,10 @@ async fn main() -> io::Result<()> {
         );
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-dioxus-calibration" {
+        return memory_evidence::ui_calibration_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-ui-timing-bound" {
         return memory_evidence::ui_timing_cli(args);
     }

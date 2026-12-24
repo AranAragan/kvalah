@@ -47,6 +47,8 @@ pub use usage::process_has_exited;
 pub use usage::{ProcessUsage, process_usage};
 #[cfg(unix)]
 mod python_guard;
+#[cfg(all(windows, feature = "qa-display"))]
+pub mod qa_display;
 #[cfg(windows)]
 pub mod windows_sensors;
 #[cfg(unix)]

@@ -53,6 +53,7 @@ targets = [
 ]
 
 [features]
+workspace-qa = []
 default = [
     "tokio_runtime",
     "transparent",

@@ -484,6 +484,24 @@ telemetry and available quota, and signs with the original measurement time.
 Refresh consumes no extra slot and does not open a listener.
 
 
+The Windows Workspace build with `mt013-ui-qa` provides the isolated
+`--mt013-ui-calibrate <new-absolute-qa-directory>` operation for before-load
+calibration. It opens a disposable Dioxus window without requesting focus.
+Its input commands address only the scoped WebView controls. Each accepted
+event records the Dioxus handler and mount callback, then independently
+checks the event-specific marker in the visible Windows desktop output.
+The sampler reads only the marker pixels in the current process's window
+and stores the matching marker and DXGI QPC update time. A covered or
+unconfirmed marker refuses calibration. [Windows frame timing contract](https://learn.microsoft.com/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info)
+
+The output includes the original `CLOCK.json` and `EVENTS.ndjson` even when an
+attempt stops after the first action. A successful observation reports
+`CALIBRATION.json` after the display observer has ended. Use the Desktop
+`--memory-review-dioxus-calibration <report> <events> <anchors>` command with
+external SHA-256 values, the observed PID and QPC frequency. Calibration
+does not grant UI evidence credit. Signed scoring intervals and the separate
+Stop from a live QA window are required for qualification.
+
 The Windows lab requests NVML telemetry from an owned sensor process. Its
 preparation covers driver loading and device lookup. Every requested sample has
 a separate two-second freshness bound within the original consent deadline.
