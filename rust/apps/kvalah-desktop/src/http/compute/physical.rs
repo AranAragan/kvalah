@@ -591,8 +591,8 @@ impl Monitor {
                         "MT01 duty deadline",
                     ));
                 }
-                if self.duty.as_ref().is_some_and(|duty| duty.remaining() > 0) {
-                    std::thread::sleep(Duration::from_millis(60));
+                if let Some(wait) = self.duty.as_ref().and_then(duty::Duty::wait_for_sample) {
+                    std::thread::sleep(wait);
                 }
             }
             Ok(())

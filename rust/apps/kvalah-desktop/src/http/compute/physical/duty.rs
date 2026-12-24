@@ -15,6 +15,7 @@ const LIMIT: u64 = 512;
 // dispatch. Verified completion replaces this reservation with measured debt.
 const DISPATCH_RESERVATION: u64 = 1_500_000 * 100;
 const MAX_SAMPLE_GAP_MS: u64 = 500;
+const MAX_WAIT_POLL_MS: u64 = 60;
 
 fn invalid() -> io::Error {
     io::Error::other("MT01 duty checkpoint conflict")
@@ -83,6 +84,19 @@ impl Credit {
         }
         self.previous = Some((at_ms, cap));
         Ok(())
+    }
+
+    fn wait_for_sample(&self) -> Option<Duration> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let cap = u64::from(self.previous.map_or(0, |(_, cap)| cap));
+        let ms = if cap == 0 {
+            MAX_WAIT_POLL_MS
+        } else {
+            self.remaining.div_ceil(cap).min(MAX_WAIT_POLL_MS)
+        };
+        Some(Duration::from_millis(ms))
     }
 }
 
@@ -295,6 +309,12 @@ impl Duty {
         self.credit.remaining
     }
 
+    /// Wake by the point at which the last verified share could settle the
+    /// remaining balance. Only the next observation can actually settle it.
+    pub(super) fn wait_for_sample(&self) -> Option<Duration> {
+        self.credit.wait_for_sample()
+    }
+
     pub(super) fn reserve(&mut self, sequence: u32) -> io::Result<()> {
         if self.pending.is_some() || self.remaining() != 0 {
             return Err(invalid());
@@ -362,6 +382,26 @@ impl Duty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polls_near_payoff_without_crediting_a_prediction() -> io::Result<()> {
+        let mut credit = Credit::new(251);
+        assert_eq!(credit.wait_for_sample(), Some(Duration::from_millis(60)));
+        credit.observe(1_000, 25)?;
+        assert_eq!(credit.wait_for_sample(), Some(Duration::from_millis(11)));
+        assert_eq!(credit.remaining, 251);
+        credit.observe(1_011, 10)?;
+        assert_eq!(credit.remaining, 141);
+        assert_eq!(credit.wait_for_sample(), Some(Duration::from_millis(15)));
+        credit.observe(1_026, 0)?;
+        assert_eq!(credit.remaining, 141);
+        assert_eq!(credit.wait_for_sample(), Some(Duration::from_millis(60)));
+        credit.observe(1_800, 25)?;
+        assert_eq!(credit.remaining, 141);
+        credit.observe(1_806, 25)?;
+        assert_eq!(credit.wait_for_sample(), None);
+        Ok(())
+    }
 
     fn idle_fixture() -> io::Result<(tempfile::TempDir, Directory)> {
         let work = tempfile::tempdir()?;
