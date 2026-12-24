@@ -217,17 +217,23 @@ fn isolation(value: &Value, anchors: &Anchors) -> Check {
             .next()
             .ok_or_else(|| format!("missing isolation process {role} {peer:?}"))?;
         ensure(matches.next().is_none(), "duplicate isolation role")?;
+        if matches!(role, "broker" | "read-helper") {
+            ensure(
+                process["binary"] == anchors.scope.helper,
+                "isolated broker or read helper differs from the pinned image",
+            )?;
+        }
         if let Some(peer) = peer {
             ensure(
-                process["binary"] == anchors.scope.helper
-                    && process["read_fragment"]["peer_pin"] == anchors.partner_pins[peer],
-                "isolated read helper uses a different image or peer",
+                process["read_fragment"]["peer_pin"] == anchors.partner_pins[peer],
+                "isolated read helper uses a different peer",
             )?;
         }
         let observed = &process["read_fragment"];
         ensure(
             positive(&process["pid"])
                 && positive(&process["parent_pid"])
+                && process["parent_pid"] != process["pid"]
                 && digest(&process["binary"])
                 && process["token"] == "AppContainer"
                 && count(&process["unlisted_handles"]) == Some(0)
@@ -534,6 +540,38 @@ pub fn inspect(anchors: &Anchors, documents: &BTreeMap<String, Vec<u8>>) -> Insp
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn isolation_summary_rejects_a_foreign_broker_image_and_self_parent() {
+        let anchors = anchors();
+        let processes: Vec<_> = [("broker", None), ("cuda", None)]
+            .into_iter()
+            .chain(PEERS.into_iter().map(|peer| ("read-helper", Some(peer))))
+            .enumerate()
+            .map(|(index, (role, peer))| {
+                let pid = index + 10;
+                let denied: BTreeMap<_, _> = DENIALS
+                    .into_iter()
+                    .map(|name| (name, json!({"pid":pid,"source":"win32","code":5})))
+                    .collect();
+                json!({
+                    "pid":pid,"parent_pid":100,"role":role,"peer":peer,
+                    "binary":anchors.scope.helper,"token":"AppContainer","unlisted_handles":0,
+                    "denied":denied,"started_ms":100,"exited_ms":102,"empty_job_ms":103,
+                    "read_fragment":{"pid":pid,"bytes":3072,"sha256":"ab".repeat(32),"at_ms":101,
+                        "peer_pin":peer.map(|name| &anchors.partner_pins[name])}
+                })
+            })
+            .collect();
+        let original = json!({"processes":processes});
+        assert!(isolation(&original, &anchors).is_ok());
+        let mut foreign = original.clone();
+        foreign["processes"][0]["binary"] = json!("ff".repeat(32));
+        assert!(isolation(&foreign, &anchors).is_err());
+        let mut impossible = original;
+        impossible["processes"][2]["parent_pid"] = impossible["processes"][2]["pid"].clone();
+        assert!(isolation(&impossible, &anchors).is_err());
+    }
 
     fn anchors() -> Anchors {
         Anchors {
