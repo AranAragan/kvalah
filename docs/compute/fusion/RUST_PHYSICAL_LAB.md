@@ -597,6 +597,14 @@ Run the release binary against the original fragment and a separately
 corrupted copy with the same independently pinned digest. The original
 exercises the on-disk store, retry and corruption check. An input with the
 wrong digest is refused before the cache directory is created.
+Keep the original as `compatibility-fragment.fp16` and the release binary's
+output as `compatibility-fixture.json` in the private evidence directory. The
+external capture anchors carry `compatibilityFragmentSha256`. The indexed
+build document binds that same value in `compatibility_fragment_sha256`.
+The compatibility document binds the original and the replay output in
+`fixture.fragment_sha256` and `fixture.replay_sha256`. Native intake checks the
+content in a fresh temporary cache before accepting the verified compatibility
+input. The same replay runs during static campaign admission.
 
 The quota calibration exercises the ledger with an isolated clock and
 disposable files. The optional output directory retains eight primary ledger

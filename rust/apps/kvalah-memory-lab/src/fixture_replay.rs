@@ -1,6 +1,6 @@
 //! Offline release regression for a fragment with an independently pinned digest.
 use super::{Hash, LEN, Store, check, hex, parse_id, read_limited, vector};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, io, path::Path};
 
 pub(super) fn replay(root: &Path, id: &Hash, data: &[u8]) -> io::Result<()> {
@@ -26,23 +26,26 @@ pub(super) fn replay(root: &Path, id: &Hash, data: &[u8]) -> io::Result<()> {
     check(reopened.get(id).is_err())
 }
 
-pub(super) fn command(path: &Path, expected: &str, cache: &Path) -> io::Result<()> {
+/// Reproduce the checked store operations in a new private cache.
+pub fn verify(data: &[u8], expected: &str, cache: &Path) -> io::Result<Value> {
     let id = parse_id(expected)?;
     check(hex(&id) == expected)?;
+    replay(cache, &id, data)?;
+    Ok(json!({
+        "schema":1,
+        "kind":"real_fragment_retry_and_corruption",
+        "fragment_sha256":expected,
+        "bytes":LEN,
+        "retries_created_new_entries":0,
+        "conflicting_write_rejected":true,
+        "corrupt_cache_read_rejected":true
+    }))
+}
+
+pub(super) fn command(path: &Path, expected: &str, cache: &Path) -> io::Result<()> {
     let data = read_limited(path, LEN as u64)?;
-    replay(cache, &id, &data)?;
-    serde_json::to_writer(
-        io::stdout().lock(),
-        &json!({
-            "schema":1,
-            "kind":"real_fragment_retry_and_corruption",
-            "fragment_sha256":expected,
-            "bytes":LEN,
-            "retries_created_new_entries":0,
-            "conflicting_write_rejected":true,
-            "corrupt_cache_read_rejected":true
-        }),
-    )?;
+    let result = verify(&data, expected, cache)?;
+    serde_json::to_writer(io::stdout().lock(), &result)?;
     println!();
     Ok(())
 }

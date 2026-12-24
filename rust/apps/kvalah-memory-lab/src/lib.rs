@@ -17,6 +17,7 @@ pub mod ci_evidence;
 pub mod ci_topology;
 pub mod cuda_evidence;
 mod fixture_replay;
+pub use fixture_replay::verify as verify_fragment_fixture;
 mod fragment;
 pub mod git_ancestry;
 pub mod host_quota;
@@ -70,6 +71,7 @@ use std::time::{Duration, Instant};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 const LEN: usize = 1536 * 2;
+pub const FRAGMENT_BYTES: usize = LEN;
 const MAX_FILES: usize = 32768;
 const OPS: u32 = 65536;
 // Room for requests, replies, TLS records and the handshake on the bounded protocol.

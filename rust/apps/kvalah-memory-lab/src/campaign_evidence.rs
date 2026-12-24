@@ -63,6 +63,8 @@ pub struct Anchors {
     pub ui_work: Option<ui_evidence::work::WorkAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_acknowledgements: Option<Vec<crate::stop_evidence::AckAnchor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_fragment_sha256: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -168,6 +170,10 @@ fn anchors_valid(anchors: &Anchors) -> bool {
         && peer_pins_valid(&anchors.partner_pins)
         && peer_pins_valid(&anchors.peer_binaries)
         && anchors.partner_pins.values().collect::<BTreeSet<_>>().len() == PEERS.len()
+        && anchors
+            .compatibility_fragment_sha256
+            .as_deref()
+            .is_none_or(|pin| hex_width(pin, 64))
 }
 
 fn build(value: &Value, anchors: &Anchors) -> Check {
@@ -177,6 +183,12 @@ fn build(value: &Value, anchors: &Anchors) -> Check {
             && value["cargo_lock"] == anchors.cargo_lock,
         "APK, native image or Cargo.lock differs from anchors",
     )?;
+    if let Some(pin) = &anchors.compatibility_fragment_sha256 {
+        ensure(
+            value["compatibility_fragment_sha256"] == *pin,
+            "closed compatibility fixture differs from the independent pin",
+        )?;
+    }
     let pins = value["peer_pins"]
         .as_object()
         .ok_or("missing build peer pins")?;
@@ -597,6 +609,7 @@ mod tests {
             isolation_probe: None,
             ui_work: None,
             stop_acknowledgements: None,
+            compatibility_fragment_sha256: None,
             partner_pins: PEERS
                 .into_iter()
                 .zip(['a', 'b', 'c'])

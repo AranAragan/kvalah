@@ -120,6 +120,7 @@ struct InspectionOutput {
     quota_primary: Verification,
     ci_primary: Verification,
     compatibility_ancestry: Verification,
+    compatibility_fixture: Verification,
     quality_primary: Verification,
     ui_cuda_primary: Verification,
     stop_ack_primary: Verification,
@@ -972,6 +973,20 @@ fn inspect(
             reason: error.to_string(),
         },
     };
+    let compatibility_fixture = match compatibility::primary_fixture(
+        evidence,
+        documents.get("compatibility").map(Vec::as_slice),
+        anchors.compatibility_fragment_sha256.as_deref(),
+    ) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "closed fragment store, retry and corruption replay verified".into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let quality_primary = match primary_quality(
         evidence,
         authority,
@@ -1019,6 +1034,7 @@ fn inspect(
         && quota_primary.verified
         && ci_primary.verified
         && compatibility_ancestry.verified
+        && compatibility_fixture.verified
         && quality_primary.verified
         && ui_cuda_primary.verified
         && stop_ack_primary.verified;
@@ -1037,6 +1053,7 @@ fn inspect(
         quota_primary,
         ci_primary,
         compatibility_ancestry,
+        compatibility_fixture,
         quality_primary,
         ui_cuda_primary,
         stop_ack_primary,
@@ -1874,6 +1891,7 @@ mod tests {
             isolation_probe: None,
             ui_work: None,
             stop_acknowledgements: None,
+            compatibility_fragment_sha256: None,
         };
         let first = inspect(&evidence, &evidence, &anchors, None);
         let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
@@ -1884,6 +1902,7 @@ mod tests {
         assert!(!blocked.ui_cuda_primary.verified);
         assert!(!blocked.stop_ack_primary.verified);
         assert!(!blocked.compatibility_ancestry.verified);
+        assert!(!blocked.compatibility_fixture.verified);
         assert_eq!(
             blocked.ui_cuda_primary.reason,
             "independent UI CUDA anchors missing"
