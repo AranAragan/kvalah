@@ -161,18 +161,15 @@ fn revision_scope_valid(scope: &Scope) -> bool {
             .all(|s| hex_width(s, 40))
 }
 
+fn software_scope_valid(scope: &Scope) -> bool {
+    revision_scope_valid(scope) && hex_width(&scope.desktop, 64) && hex_width(&scope.helper, 64)
+}
+
 fn anchors_valid(anchors: &Anchors) -> bool {
-    let scope = &anchors.scope;
-    revision_scope_valid(scope)
-        && [
-            &scope.desktop,
-            &scope.helper,
-            &anchors.apk,
-            &anchors.android_native,
-            &anchors.cargo_lock,
-        ]
-        .into_iter()
-        .all(|s| hex_width(s, 64))
+    software_scope_valid(&anchors.scope)
+        && [&anchors.apk, &anchors.android_native, &anchors.cargo_lock]
+            .into_iter()
+            .all(|s| hex_width(s, 64))
         && peer_pins_valid(&anchors.partner_pins)
         && peer_pins_valid(&anchors.peer_binaries)
         && anchors.partner_pins.values().collect::<BTreeSet<_>>().len() == PEERS.len()
@@ -487,10 +484,17 @@ fn review(source: &str, bytes: &[u8], anchors: &Anchors) -> Check {
             "protocol bytes do not match registered digest",
         );
     }
-    ensure(
-        anchors_valid(anchors),
-        "missing or invalid independent anchors",
-    )?;
+    if matches!(source, "ci" | "compatibility") {
+        ensure(
+            software_scope_valid(&anchors.scope),
+            "missing or invalid independent software scope",
+        )?;
+    } else {
+        ensure(
+            anchors_valid(anchors),
+            "missing or invalid independent anchors",
+        )?;
+    }
     let value = parse_unique_json(bytes).map_err(|error| format!("malformed JSON: {error}"))?;
     if source != "quality" {
         scoped(&value, anchors)?;
@@ -653,6 +657,51 @@ mod tests {
             wrong_scope,
             Err("missing or invalid protocol revision scope".into()),
         );
+    }
+
+    #[test]
+    fn software_evidence_does_not_depend_on_device_enrollment() {
+        let mut anchors = anchors();
+        anchors.apk.clear();
+        anchors.android_native.clear();
+        anchors.peer_binaries.clear();
+        anchors.partner_pins.clear();
+        let jobs: Vec<_> = EXPECTED_JOBS
+            .into_iter()
+            .enumerate()
+            .map(|(id, (workflow, name))| {
+                json!({"workflow":workflow, "name":name, "id":id + 1,
+                    "conclusion":"success", "head_sha":anchors.scope.commit,
+                    "checkout_sha":anchors.scope.commit, "checkout_tree":anchors.scope.tree})
+            })
+            .collect();
+        let files = BTreeMap::from([
+            (
+                "ci".into(),
+                serde_json::to_vec(&json!({"scope":anchors.scope, "jobs":jobs})).unwrap(),
+            ),
+            (
+                "compatibility".into(),
+                serde_json::to_vec(&json!({
+                    "scope":anchors.scope, "test_tree":anchors.scope.tree,
+                    "parent_mt":MT_COMPATIBILITY_PARENT, "parent_ne":NATIVE_COMPATIBILITY_PARENT,
+                    "platforms":["linux-x64","macos-arm64","windows-x64"],
+                    "fixture":{"signed_inputs":1,"terminal_exit":0,"corrupt_copy_exit":1}
+                }))
+                .unwrap(),
+            ),
+            (
+                "build".into(),
+                serde_json::to_vec(&json!({"scope":anchors.scope})).unwrap(),
+            ),
+        ]);
+        let report = inspect(&anchors, &files);
+        assert_eq!(report.verified_summaries, 2);
+        assert_eq!(report.sources[0].status, Status::Invalid);
+
+        anchors.scope.desktop.clear();
+        let report = inspect(&anchors, &files);
+        assert_eq!(report.verified_summaries, 0);
     }
 
     #[test]
