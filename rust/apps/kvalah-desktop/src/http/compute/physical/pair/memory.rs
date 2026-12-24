@@ -1427,6 +1427,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .stderr(Stdio::piped());
         command
     });
+    let predictions_capture = if campaign_command {
+        Some(
+            d.child(
+                &short::capture::directory_name(&session.generation.to_string()),
+                false,
+            )
+            .map_err(io::Error::other)?,
+        )
+    } else {
+        None
+    };
     let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
     monitor.check(true)?;
     let dispatch = transition_lock(&d)?;
@@ -1488,6 +1499,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     cpu: cuda_cpu_pct,
                     rows: u32::try_from(plan.packet.n).map_err(io::Error::other)?,
                     deadline,
+                    predictions_capture,
                 },
             )?)),
         },

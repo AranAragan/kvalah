@@ -387,6 +387,7 @@ kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
 kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json> [frozen-page-catalog.json]
+kvalah-desktop --memory-verify-campaign-scores <accepted-receipt.json> <anchors.json> <closed-reference.json> <frozen-page-catalog.json> <CUDA-PREDICTIONS.json>
 kvalah-desktop --memory-review-ui-presentation <presentmon-v2.csv> <external-anchors.json>
 kvalah-desktop --memory-campaign-wire-plan <protocol.json> <frozen-rows.json> <bank.json> <page-catalog.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
@@ -495,6 +496,13 @@ as the protected receiver. The offline CI verifier reads the command from
 the candidate's Git workflow object and requires all three outcomes in the
 Windows job log. The historical workflow and log remain verifiable against
 their exact checkout.
+
+For a full arm, the native CUDA observer captures the original
+`CUDA-PREDICTIONS.json` after observing the empty Job and checking the
+output digest in the terminal. The offline score check replays every signed
+row against the frozen catalog, the closed scores and the captured output.
+This proves score and choice reproduction. Campaign credit also requires
+the admission, participation, release and comparable timing evidence.
 
 Native capture anchors may include `owner_stages` with
 `terminal_sha256`, `quiescent_sha256`, `settled_sha256` and

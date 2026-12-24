@@ -39,6 +39,7 @@ pub(in super::super) struct Launch<'a> {
     pub cpu: u8,
     pub rows: u32,
     pub deadline: Instant,
+    pub predictions_capture: Option<Directory>,
 }
 
 pub(in super::super) struct Worker {
@@ -187,6 +188,7 @@ impl Worker {
         let worker = Arc::clone(&process);
         let rows = launch.rows;
         let deadline = launch.deadline;
+        let predictions_capture = launch.predictions_capture;
         let capture = thread::Builder::new()
             .name("mt01-cuda-observer".into())
             .spawn(move || {
@@ -200,6 +202,7 @@ impl Worker {
                     observed,
                     bytes,
                     diagnostics,
+                    predictions_capture,
                 };
                 observation.run(control, response)
             });
@@ -269,6 +272,7 @@ struct Observation {
     observed: u64,
     bytes: u64,
     diagnostics: Vec<u8>,
+    predictions_capture: Option<Directory>,
 }
 
 impl Observation {
@@ -369,6 +373,20 @@ impl Observation {
                 && terminal["frozen"] == true,
             "isolated CUDA terminal scope differs",
         )?;
+        if let Some(capture) = &self.predictions_capture {
+            let predictions = self.file_bytes("predictions.json")?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "missing isolated CUDA predictions")
+            })?;
+            ensure(
+                terminal["outputs"]["predictions.json"] == lab::digest(&predictions),
+                "isolated CUDA predictions differ from the terminal digest",
+            )?;
+            self.live()?;
+            capture
+                .create(crate::memory_evidence::CAMPAIGN_PREDICTIONS, &predictions)
+                .map_err(io::Error::other)?;
+            self.live()?;
+        }
         send(
             &response,
             self.rows + 1,
@@ -407,6 +425,12 @@ impl Observation {
     }
 
     fn file(&self, name: &str) -> io::Result<Option<Value>> {
+        self.file_bytes(name)?
+            .map(|raw| serde_json::from_slice(&raw).map_err(Into::into))
+            .transpose()
+    }
+
+    fn file_bytes(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         match self.result.join(name).symlink_metadata() {
             Ok(metadata) => ensure(
                 metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
@@ -428,7 +452,7 @@ impl Observation {
             raw.len() as u64 == len,
             "isolated CUDA event changed while reading",
         )?;
-        Ok(Some(serde_json::from_slice(&raw)?))
+        Ok(Some(raw))
     }
 }
 
@@ -594,6 +618,7 @@ mod tests {
             observed,
             bytes: consumed,
             diagnostics: Vec::new(),
+            predictions_capture: None,
         };
         let (control, requests) = mpsc::sync_channel(1);
         let (response, events) = mpsc::sync_channel(1);

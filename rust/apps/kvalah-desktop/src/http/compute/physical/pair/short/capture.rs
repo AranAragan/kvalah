@@ -270,12 +270,19 @@ impl CampaignCapture {
                     .dir
                     .read(CUDA_LAUNCHER, 32768)
                     .map_err(io::Error::other)?;
+                let predictions = self
+                    .dir
+                    .read(crate::memory_evidence::CAMPAIGN_PREDICTIONS, 65_536)
+                    .map_err(io::Error::other)?;
                 json!({
                     "job_empty": true,
                     "success": success,
                     "signed_frames": digest(FRAMES)?,
                     "diagnostics": digest(DIAGNOSTICS)?,
                     "cuda_launcher": launcher.as_deref().map(|raw| {
+                        json!({"bytes":raw.len(),"sha256":sha256(raw).to_string()})
+                    }),
+                    "cuda_predictions": predictions.as_deref().map(|raw| {
                         json!({"bytes":raw.len(),"sha256":sha256(raw).to_string()})
                     }),
                 })

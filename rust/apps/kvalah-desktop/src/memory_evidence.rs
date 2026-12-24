@@ -35,6 +35,7 @@ const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 pub(crate) const CAPTURE_DIAGNOSTICS_PREFIX: &str = "NATIVE-DIAGNOSTICS.prefix";
 pub(crate) const FRAGMENT_RESPONSE_OBSERVATION: &str = "mt013-fragment-response-observation";
+pub(crate) const CAMPAIGN_PREDICTIONS: &str = "CUDA-PREDICTIONS.json";
 
 pub(crate) fn string_map<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1418,6 +1419,45 @@ pub(crate) fn quality_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
     Ok(())
 }
 
+pub(crate) fn campaign_scores_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let [
+        Some(receipt),
+        Some(anchors),
+        Some(reference),
+        Some(catalog),
+        Some(predictions),
+        None,
+    ] = [
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+    ]
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected full accepted receipt, external CUDA anchors, frozen reference, page catalog and original predictions",
+        ));
+    };
+    let receipt = read_member(Path::new(&receipt), 512 * 1024)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let reference = read_member(Path::new(&reference), 512 * 1024)?;
+    let catalog = read_member(Path::new(&catalog), 64 * 1024)?;
+    let predictions = read_member(Path::new(&predictions), 65_536)?;
+    let report = short_campaign::verify_campaign_scores(
+        &receipt,
+        &anchors,
+        &reference,
+        &catalog,
+        &predictions,
+    )?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn ui_timing_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(receipt), Some(expected)) = (args.next(), args.next()) else {
         return Err(io::Error::other(
@@ -1837,6 +1877,12 @@ fn inspect_capture(
     if !observed["cuda_launcher"].is_null() {
         stream("CUDA-LAUNCHER-DIAGNOSTICS.log", &observed["cuda_launcher"])?;
     }
+    let predictions = if observed["cuda_predictions"].is_null() {
+        None
+    } else {
+        let raw = stream(CAMPAIGN_PREDICTIONS, &observed["cuda_predictions"])?;
+        Some(sha256(&raw).to_string())
+    };
     result.native_diagnostics =
         native_diagnostics(&diagnostics, "NATIVE-DIAGNOSTICS.log", generation);
     result.record_dispatch(&diagnostics, true, campaign);
@@ -1888,6 +1934,15 @@ fn inspect_capture(
         ));
     }
     rows.verify_frames()?;
+    if campaign
+        && predictions
+            .as_ref()
+            .is_none_or(|digest| rows.terminal["outputs"]["predictions.json"] != *digest)
+    {
+        return Err(invalid(
+            "full CUDA terminal differs from the captured prediction file",
+        ));
+    }
     if ui_qualification
         && !rows
             .rows

@@ -304,6 +304,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::quality_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-campaign-scores" {
+        return memory_evidence::campaign_scores_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-quota-calibration" {
         return ownership::lab_traffic::calibration::calibration_cli(args);
     }

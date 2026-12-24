@@ -484,7 +484,7 @@ pub(crate) fn anchored_cuda_receipt(
             && binding["desktop"] == expected.desktop
             && binding["route"] == expected.route,
     )?;
-    if expected.selection == Selection::ScoreUiQualificationV1 {
+    if expected.selection.catalog_file().is_some() {
         check(
             binding["input"] == expected.selection.input()
                 && binding["protocol"] == crate::short_pages::PROTOCOL,
@@ -597,6 +597,8 @@ pub struct ScoreReproduction {
     pub matched_scores: usize,
     pub matched_choices: usize,
     pub quality_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predictions_sha256: Option<String>,
 }
 
 /// Verifies a bounded qualification against the frozen closed scores.
@@ -608,9 +610,42 @@ pub fn verify_qualification_scores(
 ) -> io::Result<ScoreReproduction> {
     check(!expected.selection.is_campaign() && expected.reference == SCORE_REFERENCE)?;
     let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
-    review_qualification_score_rows(expected.selection, &scored.rows, reference, catalog)?;
-    let matched_pages = scored.rows.len();
-    Ok(ScoreReproduction {
+    review_score_rows(expected.selection, &scored.rows, reference, catalog)?;
+    Ok(reproduction(
+        expected,
+        receipt_sha256,
+        scored.rows.len(),
+        None,
+    ))
+}
+
+/// Verify the frozen full-arm rows and the file bound to the signed CUDA terminal.
+pub fn verify_campaign_scores(
+    raw: &[u8],
+    expected: &CudaReceiptAnchor,
+    reference: &[u8],
+    catalog: &[u8],
+    predictions: &[u8],
+) -> io::Result<ScoreReproduction> {
+    check(expected.selection == Selection::ScoreFour && expected.reference == SCORE_REFERENCE)?;
+    let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
+    review_score_rows(expected.selection, &scored.rows, reference, Some(catalog))?;
+    let predicted = verify_campaign_predictions(&scored, predictions)?;
+    Ok(reproduction(
+        expected,
+        receipt_sha256,
+        scored.rows.len(),
+        Some(predicted),
+    ))
+}
+
+fn reproduction(
+    expected: &CudaReceiptAnchor,
+    receipt_sha256: String,
+    matched_pages: usize,
+    predictions_sha256: Option<String>,
+) -> ScoreReproduction {
+    ScoreReproduction {
         receipt_sha256,
         generation: expected.generation.clone(),
         selection: expected.selection,
@@ -618,18 +653,46 @@ pub fn verify_qualification_scores(
         matched_scores: matched_pages * 4,
         matched_choices: matched_pages,
         quality_status: "QUALITY_GAIN_NOT_DEMONSTRATED",
-    })
+        predictions_sha256,
+    }
 }
 
-fn review_qualification_score_rows(
+fn verify_campaign_predictions(scored: &ScoredRows, raw: &[u8]) -> io::Result<String> {
+    let digest = hex(&hash(raw));
+    check(scored.terminal["outputs"]["predictions.json"] == digest)?;
+    let output = crate::pilot_score::parse_unique_json(raw)?;
+    check(
+        output
+            .as_object()
+            .is_some_and(|map| map.len() == scored.rows.len()),
+    )?;
+    for row in &scored.rows {
+        let row_hash = row["row_hash"].as_str().ok_or_else(bad)?;
+        let entry = &output[row_hash];
+        let logits = &entry["logits"];
+        let scores: [f64; 4] = serde_json::from_value(logits["score-four"].clone())?;
+        let authenticated: [f64; 4] = serde_json::from_value(row["logits"].clone())?;
+        check(
+            logits.as_object().is_some_and(|map| map.len() == 1)
+                && entry["hits"] == row["hits"]
+                && entry["joint_us"].as_u64().is_some()
+                && scores == authenticated,
+        )?;
+    }
+    // Each vector has the same complete, ordered scores as the frozen reference.
+    // Applying the frozen first-maximum selection therefore reproduces each choice.
+    Ok(digest)
+}
+
+fn review_score_rows(
     selection: Selection,
     rows: &[Value],
     reference: &[u8],
     catalog: Option<&[u8]>,
 ) -> io::Result<()> {
-    check(!selection.is_campaign() && rows.len() == selection.indices().len())?;
-    let scoped = selection == Selection::ScoreUiQualificationV1;
-    let catalog = if scoped {
+    check(rows.len() == selection.indices().len())?;
+    let ordered_catalog = selection.catalog_file().is_some();
+    let catalog = if ordered_catalog {
         Some(crate::campaign::catalog_for(
             selection,
             catalog.ok_or_else(bad)?,
@@ -641,8 +704,8 @@ fn review_qualification_score_rows(
     for (ordinal, (&index, row)) in selection.indices().iter().zip(rows).enumerate() {
         let pinned = catalog
             .as_ref()
-            .map(|pages| &pages[if scoped { ordinal } else { index }]);
-        let (source_index, digest, hits) = if scoped {
+            .map(|pages| &pages[if ordered_catalog { ordinal } else { index }]);
+        let (source_index, digest, hits) = if ordered_catalog {
             let page = pinned.ok_or_else(bad)?;
             (page.source_index, page.sha256.as_str(), page.positions)
         } else {
@@ -1061,6 +1124,43 @@ mod tests {
     }
 
     #[test]
+    fn full_prediction_file_must_match_the_signed_terminal_and_rows() -> io::Result<()> {
+        let row = "a".repeat(64);
+        let mut scored = ScoredRows {
+            session: "fixture".into(),
+            pid: 27,
+            rows: vec![json!({"row_hash":row,"hits":7,"logits":[4.0,4.0,2.0,1.0]})],
+            terminal: Value::Null,
+            frames: Vec::new(),
+        };
+        let valid = json!({
+            &row: {"hits":7,"joint_us":43,"logits":{"score-four":[4.0,4.0,2.0,1.0]}}
+        });
+        let terminal = |bytes: &[u8]| json!({"outputs":{"predictions.json":hex(&hash(bytes))}});
+        let raw = serde_json::to_vec(&valid)?;
+        scored.terminal = terminal(&raw);
+        assert_eq!(
+            verify_campaign_predictions(&scored, &raw)?,
+            hex(&hash(&raw))
+        );
+        assert!(verify_campaign_predictions(&scored, b"{}").is_err());
+        for changed in [
+            json!({}),
+            json!({&row:{"hits":8,"joint_us":43,"logits":{"score-four":[4.0,4.0,2.0,1.0]}}}),
+            json!({&row:{"hits":7,"joint_us":43,"logits":{"score-four":[4.0,4.0,2.0,0.0]}}}),
+            json!({&row:{"hits":7,"joint_us":43,"logits":{"score-local":[4.0,4.0,2.0,1.0]}}}),
+        ] {
+            let forged = serde_json::to_vec(&changed)?;
+            scored.terminal = terminal(&forged);
+            assert!(verify_campaign_predictions(&scored, &forged).is_err());
+        }
+        let duplicate = format!("{{\"{row}\":null,\"{row}\":{}}}", valid[&row]);
+        scored.terminal = terminal(duplicate.as_bytes());
+        assert!(verify_campaign_predictions(&scored, duplicate.as_bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn ui_timing_bound_preserves_cadence_and_excludes_gaps() -> io::Result<()> {
         assert_eq!(
             ui_capacity(&[(1, 453_000_001)])?,
@@ -1464,33 +1564,19 @@ mod tests {
                 })
             })
             .collect();
-        review_qualification_score_rows(mode, &rows, &reference, Some(&catalog))?;
-        assert!(review_qualification_score_rows(mode, &rows, &reference, None).is_err());
+        review_score_rows(mode, &rows, &reference, Some(&catalog))?;
+        assert!(review_score_rows(mode, &rows, &reference, None).is_err());
+        assert!(review_score_rows(mode, &rows[..31], &reference, Some(&catalog)).is_err());
         assert!(
-            review_qualification_score_rows(mode, &rows[..31], &reference, Some(&catalog)).is_err()
-        );
-        assert!(
-            review_qualification_score_rows(
-                Selection::ScoreFour,
-                &rows,
-                &reference,
-                Some(&catalog)
-            )
-            .is_err()
+            review_score_rows(Selection::ScoreFour, &rows, &reference, Some(&catalog)).is_err()
         );
 
         let mut changed_catalog = catalog.clone();
         changed_catalog.push(b' ');
-        assert!(
-            review_qualification_score_rows(mode, &rows, &reference, Some(&changed_catalog))
-                .is_err()
-        );
+        assert!(review_score_rows(mode, &rows, &reference, Some(&changed_catalog)).is_err());
         let mut changed_reference = reference.clone();
         changed_reference.push(b' ');
-        assert!(
-            review_qualification_score_rows(mode, &rows, &changed_reference, Some(&catalog))
-                .is_err()
-        );
+        assert!(review_score_rows(mode, &rows, &changed_reference, Some(&catalog)).is_err());
         for (field, value) in [
             ("source_index", json!(0)),
             ("digest", json!("00".repeat(32))),
@@ -1499,17 +1585,12 @@ mod tests {
         ] {
             let mut changed = rows.clone();
             changed[0][field] = value;
-            assert!(
-                review_qualification_score_rows(mode, &changed, &reference, Some(&catalog))
-                    .is_err()
-            );
+            assert!(review_score_rows(mode, &changed, &reference, Some(&catalog)).is_err());
         }
         let mut changed = rows;
         let first = changed[0]["logits"][0].as_f64().ok_or_else(bad)?;
         changed[0]["logits"][0] = json!(first + 1.0);
-        assert!(
-            review_qualification_score_rows(mode, &changed, &reference, Some(&catalog)).is_err()
-        );
+        assert!(review_score_rows(mode, &changed, &reference, Some(&catalog)).is_err());
 
         // Exercise the archived receipt reader with a test-only key and
         // projected reference rows. This never contacts the supervisor.
