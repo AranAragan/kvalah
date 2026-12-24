@@ -58,6 +58,11 @@ pub(crate) fn collect_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
             logs.read(&format!("{id}.log"), 64 * 1024 * 1024)
                 .map_err(io::Error::other)
         },
+        |id| {
+            source
+                .read(&format!("check-run-{id}-annotations.json"), DOCUMENT_LIMIT)
+                .map_err(io::Error::other)
+        },
     )?;
     let bytes = serde_json::to_vec_pretty(&ledger)?;
     write_member(Path::new(&output), &bytes)?;

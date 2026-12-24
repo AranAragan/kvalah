@@ -58,6 +58,82 @@ struct RawJob {
     runner_id: Option<u64>,
     started_at: Option<String>,
     completed_at: Option<String>,
+    check_run_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Annotation {
+    annotation_level: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RunnerFailure {
+    NotAcquired,
+    ExecutionTimeout,
+}
+
+#[derive(Serialize)]
+struct RunnerDiagnostic {
+    job: u64,
+    run: u64,
+    attempt: u64,
+    check_run: u64,
+    annotations_sha256: String,
+    failure: RunnerFailure,
+}
+
+fn check_run_id(repository: &str, url: &str) -> io::Result<u64> {
+    let prefix = format!("https://api.github.com/repos/{repository}/check-runs/");
+    let id = url
+        .strip_prefix(&prefix)
+        .and_then(|value| {
+            let id: u64 = value.parse().ok()?;
+            (id != 0 && id.to_string() == value).then_some(id)
+        })
+        .ok_or_else(|| invalid("check run URL belongs to another repository or is invalid"))?;
+    Ok(id)
+}
+
+fn runner_failure(job: &Job, raw: &[u8]) -> io::Result<Option<RunnerFailure>> {
+    let annotations: Vec<Annotation> = serde_json::from_slice(raw)?;
+    let mut not_acquired = false;
+    let mut execution_timeout = false;
+    for record in annotations
+        .iter()
+        .filter(|row| row.annotation_level == "failure")
+    {
+        not_acquired |= record.message
+            == "The job was not acquired by Runner of type hosted even after multiple attempts";
+        execution_timeout |= record
+            .message
+            .starts_with("The job has exceeded the maximum execution time of ");
+    }
+    let Some(runner) = &job.runner else {
+        return Ok(None);
+    };
+    if job.status != "completed" || runner.started_at.is_none() || runner.completed_at.is_none() {
+        return Ok(None);
+    }
+    match (not_acquired, execution_timeout, job.conclusion.as_deref()) {
+        (true, false, Some("cancelled" | "failure"))
+            if runner.id == Some(0) && job.steps.is_empty() =>
+        {
+            Ok(Some(RunnerFailure::NotAcquired))
+        }
+        (false, true, Some("cancelled" | "timed_out" | "failure"))
+            if runner.assigned()
+                && job.log_sha256.is_some()
+                && job
+                    .steps
+                    .iter()
+                    .any(|step| step.conclusion.as_deref() == Some("cancelled")) =>
+        {
+            Ok(Some(RunnerFailure::ExecutionTimeout))
+        }
+        _ => Ok(None),
+    }
 }
 
 #[derive(Deserialize)]
@@ -98,6 +174,8 @@ pub struct Ledger {
     latest: Vec<Job>,
     unobserved_jobs: Vec<(&'static str, &'static str)>,
     raw_api_sha256: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runner_diagnostics: Vec<RunnerDiagnostic>,
 }
 
 pub fn roster() -> &'static [(&'static str, &'static str)] {
@@ -112,6 +190,7 @@ pub fn collect(
     runs_raw: &[u8],
     mut read_jobs: impl FnMut(u64) -> io::Result<Vec<u8>>,
     mut read_log: impl FnMut(u64) -> io::Result<Option<Vec<u8>>>,
+    mut read_annotations: impl FnMut(u64) -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Ledger> {
     let git: GitCommit = serde_json::from_slice(commit_raw)?;
     if !known_id(&scope.commit, 20)
@@ -154,6 +233,8 @@ pub fn collect(
     let mut attempts = Vec::new();
     let mut slots = BTreeSet::new();
     let mut ids = BTreeSet::new();
+    let mut check_runs = BTreeSet::new();
+    let mut runner_diagnostics = Vec::new();
     for run in runs.values() {
         let raw = read_jobs(run.id)?;
         raw_api_sha256.insert(format!("jobs/{}.json", run.id), hex(&hash(&raw)));
@@ -204,6 +285,30 @@ pub fn collect(
                     job.checkout_tree = Some(scope.tree.clone());
                 }
             }
+            if let Some(url) = observed.check_run_url {
+                let id = check_run_id(&scope.repository, &url)?;
+                if !check_runs.insert(id) {
+                    return Err(invalid("check run is shared by distinct job records"));
+                }
+                if job.status == "completed"
+                    && job.conclusion.as_deref() != Some("success")
+                    && let Some(raw) = read_annotations(id)?
+                {
+                    let digest = hex(&hash(&raw));
+                    raw_api_sha256
+                        .insert(format!("check-run-{id}-annotations.json"), digest.clone());
+                    if let Some(failure) = runner_failure(&job, &raw)? {
+                        runner_diagnostics.push(RunnerDiagnostic {
+                            job: job.id,
+                            run: job.run_id,
+                            attempt: job.run_attempt,
+                            check_run: id,
+                            annotations_sha256: digest,
+                            failure,
+                        });
+                    }
+                }
+            }
             attempts.push(job);
         }
     }
@@ -228,6 +333,7 @@ pub fn collect(
             unobserved_jobs.push((workflow, name));
         }
     }
+    runner_diagnostics.sort_by_key(|row| (row.run, row.attempt, row.job));
     Ok(Ledger {
         commit: scope.commit,
         tree: scope.tree,
@@ -239,6 +345,7 @@ pub fn collect(
         latest,
         unobserved_jobs,
         raw_api_sha256,
+        runner_diagnostics,
     })
 }
 
@@ -290,6 +397,14 @@ mod tests {
     }
 
     fn run(raw_runs: &Value, jobs: &Value) -> io::Result<Ledger> {
+        run_with_annotations(raw_runs, jobs, |_| Ok(None))
+    }
+
+    fn run_with_annotations(
+        raw_runs: &Value,
+        jobs: &Value,
+        annotations: impl FnMut(u64) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<Ledger> {
         collect(
             scope(),
             &raw_commit(),
@@ -308,6 +423,7 @@ mod tests {
                     format!("[command] git log -1 --format=%H\n{revision}\n").into_bytes(),
                 ))
             },
+            annotations,
         )
     }
 
@@ -359,6 +475,7 @@ mod tests {
                 &raw_commit(),
                 b"{}",
                 |_| unreachable!(),
+                |_| unreachable!(),
                 |_| unreachable!()
             )
             .is_err()
@@ -392,6 +509,82 @@ mod tests {
         assert!(!runner.assigned());
         assert_eq!(runner.completed_at.as_deref(), Some("2026-12-23T17:34:15Z"));
         assert!(find(302).runner.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ties_failure_diagnostics_to_the_check_run_and_actual_runner_state() -> io::Result<()> {
+        let mut jobs = list();
+        let first = &mut jobs[0]["jobs"][0];
+        first["runner_id"] = json!(203);
+        first["started_at"] = json!("2026-12-23T17:34:17Z");
+        first["completed_at"] = json!("2026-12-23T18:34:17Z");
+        first["conclusion"] = json!("cancelled");
+        first["steps"][0]["conclusion"] = json!("cancelled");
+        first["check_run_url"] =
+            json!("https://api.github.com/repos/example/kvalah/check-runs/501");
+        let second = &mut jobs[0]["jobs"][1];
+        second["runner_id"] = json!(0);
+        second["started_at"] = json!("2026-12-23T17:19:13Z");
+        second["completed_at"] = json!("2026-12-23T17:34:15Z");
+        second["check_run_url"] =
+            json!("https://api.github.com/repos/example/kvalah/check-runs/512");
+        let timeout = "The job has exceeded the maximum execution time of 1h0m0s";
+        let before_acquire =
+            "The job was not acquired by Runner of type hosted even after multiple attempts";
+        let notice = "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.";
+        let message = |level, message| json!({"annotation_level": level, "message": message});
+        let timeout_rows =
+            serde_json::to_vec(&[message("failure", timeout), message("notice", notice)])?;
+        let queue_rows = serde_json::to_vec(&[message("failure", before_acquire)])?;
+        let audit = run_with_annotations(&runs(), &jobs, |id| {
+            Ok(Some(match id {
+                501 => timeout_rows.clone(),
+                512 => queue_rows.clone(),
+                _ => unreachable!(),
+            }))
+        })?;
+        assert_eq!(audit.runner_diagnostics.len(), 2);
+        let execution = &audit.runner_diagnostics[0];
+        assert_eq!((execution.job, execution.check_run), (301, 501));
+        assert!(matches!(execution.failure, RunnerFailure::ExecutionTimeout));
+        assert_eq!(execution.annotations_sha256, hex(&hash(&timeout_rows)));
+        let queue = &audit.runner_diagnostics[1];
+        assert_eq!((queue.job, queue.check_run), (312, 512));
+        assert!(matches!(queue.failure, RunnerFailure::NotAcquired));
+        assert_eq!(
+            audit.raw_api_sha256["check-run-512-annotations.json"],
+            hex(&hash(&queue_rows))
+        );
+
+        let exchanged = run_with_annotations(&runs(), &jobs, |id| {
+            Ok(Some(if id == 501 {
+                queue_rows.clone()
+            } else {
+                timeout_rows.clone()
+            }))
+        })?;
+        assert!(exchanged.runner_diagnostics.is_empty());
+        let contradictory = serde_json::to_vec(&[
+            message("failure", timeout),
+            message("failure", before_acquire),
+        ])?;
+        for unconfirmed in [
+            contradictory,
+            serde_json::to_vec(&[message("notice", notice)])?,
+        ] {
+            let audit = run_with_annotations(&runs(), &jobs, |_| Ok(Some(unconfirmed.clone())))?;
+            assert!(audit.runner_diagnostics.is_empty());
+        }
+        assert!(run_with_annotations(&runs(), &jobs, |_| Ok(Some(b"null".to_vec()))).is_err());
+        assert!(run(&runs(), &jobs)?.runner_diagnostics.is_empty());
+
+        let mut reused = jobs.clone();
+        reused[0]["jobs"][1]["check_run_url"] = reused[0]["jobs"][0]["check_run_url"].clone();
+        assert!(run(&runs(), &reused).is_err());
+        jobs[0]["jobs"][1]["check_run_url"] =
+            json!("https://api.github.com/repos/other/kvalah/check-runs/512");
+        assert!(run(&runs(), &jobs).is_err());
         Ok(())
     }
 }

@@ -365,6 +365,13 @@ Keep every response page from the candidate. Lists accept a single response
 or the JSON array of pages from `gh api --paginate --slurp`. Rust checks
 the response counts, run identity and all recorded attempts. The independent
 checkout observations and the signed index have their own sources.
+For a failed or cancelled job, keep the original GitHub check-run annotation
+array as `check-run-<check-run-id>-annotations.json` beside the commit response.
+The collector takes the ID from the job's check-run URL for the same repository.
+It records failure to acquire a runner only with an unassigned job and zero
+steps. It records an execution timeout only with an assigned runner, a primary
+job log and a cancelled step. Each diagnosis carries the attempt and the
+annotation digest. Missing or conflicting annotations leave the cause open.
 
 The protected fragment receiver uses a dedicated native Desktop worker as the
 parent of the AppContainer helper. It rechecks the enrolled generation, recipe
