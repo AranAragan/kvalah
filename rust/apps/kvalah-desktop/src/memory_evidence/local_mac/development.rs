@@ -1,9 +1,10 @@
 //! Select development checks from a Git comparison without changing the acceptance roster.
 
 use super::{Subject, hex_id};
+use crate::memory_evidence::{offline_git, require_kvalah_origin};
 use kvalah_memory_lab::ci_topology::MAC_JOBS;
 use serde::Serialize;
-use std::{collections::BTreeSet, ffi::OsString, io, path::Path, process::Command};
+use std::{collections::BTreeSet, ffi::OsString, io, path::Path};
 
 #[derive(Serialize)]
 pub(super) struct Plan {
@@ -47,24 +48,6 @@ fn by_paths(paths: &[&str]) -> Option<BTreeSet<&'static str>> {
     Some(selected)
 }
 
-fn git(repository: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repository)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            "Git could not verify the local development comparison",
-        ));
-    }
-    Ok(output.stdout)
-}
-
 pub(super) fn plan(
     subject: &Subject,
     comparison: Option<&(OsString, OsString)>,
@@ -87,7 +70,7 @@ pub(super) fn plan(
             io::Error::other("development comparison requires an exact base commit SHA")
         })?;
     let repository = Path::new(repository);
-    let resolved = git(
+    let resolved = offline_git(
         repository,
         &[
             "rev-parse",
@@ -101,18 +84,10 @@ pub(super) fn plan(
             "development comparison candidate tree differs",
         ));
     }
-    let origin = git(repository, &["remote", "get-url", "origin"])?;
-    if !matches!(
-        std::str::from_utf8(&origin).ok().map(str::trim),
-        Some(
-            "https://github.com/AranAragan/kvalah"
-                | "https://github.com/AranAragan/kvalah.git"
-                | "git@github.com:AranAragan/kvalah.git"
-        )
-    ) {
+    if require_kvalah_origin(repository).is_err() {
         return Ok(all("unrecognized_origin", Some(base.to_owned()), None));
     }
-    if git(
+    if offline_git(
         repository,
         &["merge-base", "--is-ancestor", base, &subject.commit],
     )
@@ -120,7 +95,7 @@ pub(super) fn plan(
     {
         return Ok(all("no_verified_ancestry", Some(base.to_owned()), None));
     }
-    let raw = git(
+    let raw = offline_git(
         repository,
         &[
             "diff",

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const TARGET: &str = "8cc93096b735177e6226dc308bd52623e30cef194ea739e52e855f3f257375e5";
-pub const MT_COMPATIBILITY_PARENT: &str = "6f5a309e41b1094f004c5987243c2198d3a617a8";
-pub const NATIVE_COMPATIBILITY_PARENT: &str = "1174b35f88b1a908d39f987961ecfc78605efa30";
+const MT_COMPATIBILITY_PARENT: &str = crate::git_ancestry::MT_BASE.0;
+const NATIVE_COMPATIBILITY_PARENT: &str = crate::git_ancestry::NATIVE_BASE.0;
 const DENIALS: [&str; 4] = [
     "full_source",
     "alternate_path",

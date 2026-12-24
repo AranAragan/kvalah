@@ -312,6 +312,11 @@ fn approved(
             documents.get("ci").map(Vec::as_slice),
             &anchors.scope,
         )?;
+        memory_evidence::compatibility::primary(
+            &evidence,
+            documents.get("compatibility").map(Vec::as_slice),
+            &anchors.scope,
+        )?;
         memory_evidence::primary_quality(
             &evidence,
             authority,

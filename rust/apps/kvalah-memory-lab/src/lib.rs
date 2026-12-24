@@ -17,6 +17,7 @@ pub mod ci_topology;
 pub mod cuda_evidence;
 mod fixture_replay;
 mod fragment;
+pub mod git_ancestry;
 mod identity;
 pub mod isolation_chain;
 pub mod native_parity;

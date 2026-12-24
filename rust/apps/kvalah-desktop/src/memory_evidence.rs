@@ -1,5 +1,6 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
+pub(crate) mod compatibility;
 pub(crate) mod hosted_ci;
 pub(crate) mod local_mac;
 pub(crate) mod outcome;
@@ -116,6 +117,7 @@ struct InspectionOutput {
     traffic_primary: PrimaryTraffic,
     isolation_primary: Verification,
     ci_primary: Verification,
+    compatibility_ancestry: Verification,
     quality_primary: Verification,
     ui_cuda_primary: Verification,
     stop_ack_primary: Verification,
@@ -155,6 +157,47 @@ fn write_member(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Directory::open(parent)
         .and_then(|dir| dir.create(name, bytes))
         .map_err(io::Error::other)
+}
+
+fn offline_git(repository: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "offline Git operation failed ({})",
+            args.first().copied().unwrap_or_default()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn require_kvalah_origin(repository: &Path) -> io::Result<()> {
+    let origin = offline_git(repository, &["remote", "get-url", "origin"])?;
+    if matches!(
+        std::str::from_utf8(&origin).ok().map(str::trim),
+        Some(
+            "https://github.com/AranAragan/kvalah"
+                | "https://github.com/AranAragan/kvalah.git"
+                | "git@github.com:AranAragan/kvalah.git"
+        )
+    ) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "local Git origin does not match the registered repository",
+        ))
+    }
 }
 
 pub(crate) fn stand_readiness_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -820,6 +863,21 @@ fn inspect(
             reason: error.to_string(),
         },
     };
+    let compatibility_ancestry = match compatibility::primary(
+        evidence,
+        documents.get("compatibility").map(Vec::as_slice),
+        &anchors.scope,
+    ) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "candidate ancestry reaches both registered baseline revisions and trees"
+                .into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let quality_primary = match primary_quality(
         evidence,
         authority,
@@ -864,6 +922,7 @@ fn inspect(
         && traffic_primary.verified
         && isolation_primary.verified
         && ci_primary.verified
+        && compatibility_ancestry.verified
         && quality_primary.verified
         && ui_cuda_primary.verified
         && stop_ack_primary.verified;
@@ -880,6 +939,7 @@ fn inspect(
         traffic_primary,
         isolation_primary,
         ci_primary,
+        compatibility_ancestry,
         quality_primary,
         ui_cuda_primary,
         stop_ack_primary,
@@ -1607,6 +1667,7 @@ mod tests {
         assert!(!blocked.isolation_primary.verified);
         assert!(!blocked.ui_cuda_primary.verified);
         assert!(!blocked.stop_ack_primary.verified);
+        assert!(!blocked.compatibility_ancestry.verified);
         assert_eq!(
             blocked.ui_cuda_primary.reason,
             "independent UI CUDA anchors missing"

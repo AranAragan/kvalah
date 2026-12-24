@@ -504,6 +504,16 @@ The first persisted ingress and acknowledgement times must match the Stop
 row. Trigger, terminal state, settlement and release require their own
 observations.
 
+Capture raw offline Git evidence for both registered baselines with
+`kvalah-desktop --memory-capture-compatibility-ancestry <repo> <commit> <tree> <evidence>/compatibility-ancestry.json`.
+On the review machine use
+`kvalah-desktop --memory-review-compatibility-ancestry <file> <commit> <tree>`.
+The compatibility document binds the resulting `ancestry_sha256` under the
+review index. Both admission paths follow the archived commit objects to the
+registered MT and Native Engine trees. Review needs neither Git nor network
+access. This checks ancestry. Platform execution and closed fixture results
+retain their own evidence.
+
 The closed fragment regression is available as
 `kvalah-memory-lab verify-fragment-fixture <fp16> <external-sha256> <new-private-cache>`.
 Run the release binary against the original fragment and a separately
