@@ -1,6 +1,9 @@
 //! Reservations against the local device budget on supported physical hosts.
 use super::super::budget;
-use super::{Directory, FILE, LIMIT, Ledger, io, transaction_at};
+use super::{
+    Directory, FILE, LIMIT, Ledger, LedgerWrite, denied, io, transaction_at,
+    transaction_recorded_at,
+};
 
 fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>) -> io::Result<T> {
     transaction_at(root, || budget::local_day(budget::now()?), f)
@@ -16,6 +19,20 @@ pub(crate) fn reserve_exact(
     requests: &[(&str, u64)],
 ) -> io::Result<()> {
     transaction(root, |book| book.reserve_exact(available, requests))
+}
+
+pub(crate) fn reserve_exact_recorded(
+    root: &Directory,
+    available: u64,
+    requests: &[(&str, u64)],
+) -> io::Result<LedgerWrite> {
+    let (_, written) = transaction_recorded_at(
+        root,
+        || budget::local_day(budget::now()?),
+        true,
+        |ledger| ledger.reserve_exact(available, requests),
+    )?;
+    written.ok_or_else(denied)
 }
 
 /// Read the same locally dated budget used by the atomic reservation.
@@ -57,6 +74,16 @@ fn observe<T>(
 
 pub(crate) fn finish(root: &Directory, id: &str, actual: u64) -> io::Result<()> {
     transaction(root, |book| book.finish(id, Some(actual)))
+}
+
+pub(crate) fn finish_recorded(root: &Directory, id: &str, actual: u64) -> io::Result<LedgerWrite> {
+    let (_, written) = transaction_recorded_at(
+        root,
+        || budget::local_day(budget::now()?),
+        true,
+        |ledger| ledger.finish(id, Some(actual)),
+    )?;
+    written.ok_or_else(denied)
 }
 
 pub(crate) fn finish_uncertain(root: &Directory, id: &str) -> io::Result<()> {

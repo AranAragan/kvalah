@@ -725,7 +725,26 @@ pub(super) fn execute(
         dir.create("short-network-consumed", generation.as_bytes())
             .map_err(io::Error::other)?;
         lease.start_meter()?;
-        lab_traffic::reserve_exact(&authority, available, &reservations)
+        let Some(archive) = &capture else {
+            return lab_traffic::reserve_exact(&authority, available, &reservations);
+        };
+        let reserved = lab_traffic::reserve_exact_recorded(&authority, available, &reservations)?;
+        let recorded = (|| {
+            let row = json!({"schema":1,"role":Role::Msi,"generation":generation,
+                "desktop_sha256":plan.route.desktop,"route":plan.route_pin,
+                "available":available,"requests":reservations,"write":reserved});
+            archive
+                .create("quota-reserved.json", &serde_json::to_vec(&row)?)
+                .map_err(io::Error::other)
+        })();
+        if let Err(error) = recorded {
+            // No receiver has been started, so there can be no wire charge.
+            for (key, _) in &reservations {
+                lab_traffic::finish(&authority, key, 0)?;
+            }
+            return Err(error);
+        }
+        Ok(())
     })();
     if let Err(error) = setup {
         lease.quiesced()?;
@@ -735,8 +754,30 @@ pub(super) fn execute(
     let mut transcripts = BTreeMap::new();
     let mut failure = None;
     for (role, key, limit) in requests {
+        let settle = |rx: u64, tx: u64, receiver_attempted: bool| -> io::Result<io::Result<()>> {
+            let actual = rx.checked_add(tx).ok_or_else(invalid)?;
+            let Some(archive) = &capture else {
+                lab_traffic::finish(&authority, &key, actual)?;
+                return Ok(Ok(()));
+            };
+            let write = lab_traffic::finish_recorded(&authority, &key, actual)?;
+            Ok((|| {
+                let row = json!({"schema":1,"role":role,"generation":generation,"route":plan.route_pin,
+                    "desktop_sha256":plan.route.desktop,
+                    "run":plan.route.peers[&role].fragment.run(),"operation":key,"reserved":limit,
+                    "receiver_attempted":receiver_attempted,"rx":rx,"tx":tx,"write":write});
+                archive
+                    .create(
+                        &format!("quota-settled-{}.json", role.name()),
+                        &serde_json::to_vec(&row)?,
+                    )
+                    .map_err(io::Error::other)
+            })())
+        };
         if failure.is_some() {
-            lab_traffic::finish(&authority, &key, 0)?;
+            if let Err(error) = settle(0, 0, false)? {
+                eprintln!("short {} zero-wire evidence failed: {error}", role.name());
+            }
             continue;
         }
         let sandbox = &plan.receivers[&role];
@@ -781,7 +822,7 @@ pub(super) fn execute(
             Ok(transcript)
         });
         let (rx, tx) = wire.traffic();
-        lab_traffic::finish(&authority, &key, rx.checked_add(tx).ok_or_else(invalid)?)?;
+        let recorded = settle(rx, tx, true)?;
         eprintln!(
             "{}",
             json!({"short_transfer":role,"rx":rx,"tx":tx,"reserved":limit,
@@ -795,6 +836,10 @@ pub(super) fn execute(
                 if probe && error.kind() == io::ErrorKind::Interrupted && rx == 0 && tx == 0 => {}
             Err(error) => failure = Some(error),
             Ok(_) => failure = Some(invalid()),
+        }
+        if let Err(error) = recorded {
+            eprintln!("short {} quota evidence failed: {error}", role.name());
+            failure.get_or_insert(error);
         }
     }
     if let Some(error) = failure {

@@ -4,6 +4,8 @@
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
+use std::time::Instant;
 use std::{collections::BTreeMap, io};
 
 pub(crate) mod calibration;
@@ -121,6 +123,27 @@ fn transaction_at<T>(
     local_day: impl FnOnce() -> io::Result<u32>,
     f: impl FnOnce(&mut Ledger) -> io::Result<T>,
 ) -> io::Result<T> {
+    let (output, _) = transaction_recorded_at(root, local_day, false, f)?;
+    Ok(output)
+}
+
+/// Original bytes from the same lock and atomic commit used to apply a charge.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LedgerWrite {
+    pub day: u32,
+    pub pid: u32,
+    pub durable_elapsed_ns: u64,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+fn transaction_recorded_at<T>(
+    root: &Directory,
+    local_day: impl FnOnce() -> io::Result<u32>,
+    record: bool,
+    f: impl FnOnce(&mut Ledger) -> io::Result<T>,
+) -> io::Result<(T, Option<LedgerWrite>)> {
     let lock = root
         .lock_file(".compute-budget-lock")
         .map_err(io::Error::other)?;
@@ -131,18 +154,41 @@ fn transaction_at<T>(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
-    state.roll(local_day()?)?;
+    let day = local_day()?;
+    state.roll(day)?;
     let result = f(&mut state)?;
     let bytes = serde_json::to_vec(&state)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::other("MT01 traffic ledger capacity reached"));
     }
-    match old {
+    match old.as_deref() {
         Some(old) if old != bytes => root.replace(FILE, &bytes).map_err(io::Error::other)?,
         None => root.create(FILE, &bytes).map_err(io::Error::other)?,
         _ => {}
     }
-    Ok(result)
+    // The clock is meaningful only within the producing process.
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    let observation = record
+        .then(|| -> io::Result<LedgerWrite> {
+            let durable_elapsed_ns = CLOCK
+                .get_or_init(Instant::now)
+                .elapsed()
+                .as_nanos()
+                .try_into()
+                .map_err(io::Error::other)?;
+            Ok(LedgerWrite {
+                day,
+                pid: std::process::id(),
+                durable_elapsed_ns,
+                before: old
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(io::Error::other)?,
+                after: String::from_utf8(bytes).map_err(io::Error::other)?,
+            })
+        })
+        .transpose()?;
+    Ok((result, observation))
 }
 
 #[cfg(test)]
@@ -273,6 +319,51 @@ mod tests {
                 book.reserve_exact(BOUND, &[("next", BOUND)])
             },
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn records_the_atomic_before_and_after_bytes_across_day_and_restart() -> io::Result<()> {
+        let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let open = || Directory::open(temp.path()).map_err(io::Error::other);
+        let raw = |root: &Directory| root.read(FILE, LIMIT as u64).map_err(io::Error::other);
+        let root = open()?;
+        let (_, held) = transaction_recorded_at(
+            &root,
+            || Ok(7),
+            true,
+            |ledger| ledger.reserve_exact(10, &[("unopened", 10)]),
+        )?;
+        let held = held.ok_or_else(denied)?;
+        let before = raw(&root)?.ok_or_else(denied)?;
+        assert_eq!(held.day, 7);
+        assert!(held.before.is_none());
+        assert_eq!(held.after.as_bytes(), before);
+        drop(root);
+
+        let reopened = open()?;
+        assert!(
+            transaction_recorded_at(
+                &reopened,
+                || Ok(6),
+                true,
+                |ledger| ledger.finish("unopened", Some(0))
+            )
+            .is_err()
+        );
+        assert_eq!(raw(&reopened)?.as_deref(), Some(before.as_slice()));
+        let (_, settled) = transaction_recorded_at(
+            &reopened,
+            || Ok(8),
+            true,
+            |ledger| ledger.finish("unopened", Some(0)),
+        )?;
+        let settled = settled.ok_or_else(denied)?;
+        assert_eq!(settled.day, 8);
+        assert_eq!(settled.before.as_deref(), Some(held.after.as_str()));
+        assert_eq!(raw(&reopened)?.as_deref(), Some(settled.after.as_bytes()));
+        assert_eq!(settled.pid, held.pid);
+        assert!(settled.durable_elapsed_ns >= held.durable_elapsed_ns);
         Ok(())
     }
 }

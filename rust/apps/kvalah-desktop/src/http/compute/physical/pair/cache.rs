@@ -281,11 +281,33 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         guard(StorageAction::Read)?;
         lab_traffic::check_available(&network, &operation, available, request)?;
     }
+    let qualification = match &req.fragment {
+        Some(read @ ReadGrant::Qualification(grant)) => Some(json!({
+            "role":grant.role,"run":grant.run,"generation":session.generation.to_string(),"grant":read.subject()?,
+            "profile_sha256":digest,"desktop_sha256":req.fragment_executable,
+            "peer":req.pin,"local_identity":lab::digest(&required(&dir,"leaf.der")?),
+            "consent":lab::digest(&required(&dir,"memory-consent-v2.json")?),
+        })),
+        _ => None,
+    };
     dir.create("consumed", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)?;
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let result = lease.start_meter().and_then(|()| {
-        let limit = if req.fragment.is_some() {
+        let limit = if let Some(scope) = &qualification {
+            let write = lab_traffic::reserve_exact_recorded(&network, available, &[(&operation, request)])?;
+            let recorded = (|| {
+                let row = json!({"schema":1,"scope":scope,"operation":operation,
+                    "available":available,"reserved":request,"write":write});
+                dir.create("mt013-quota-reserved.json", &serde_json::to_vec(&row)?).map_err(io::Error::other)
+            })();
+            if let Err(error) = recorded {
+                // This is before entering storage, including its socket setup.
+                lab_traffic::finish(&network, &operation, 0)?;
+                return Err(error);
+            }
+            request
+        } else if req.fragment.is_some() {
             lab_traffic::reserve_exact(&network, available, &[(&operation, request)])?;
             request
         } else {
@@ -302,23 +324,35 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             &mut guard,
         );
         let (rx, tx) = quota.traffic();
-        let outcome = lab_traffic::finish(
-            &network,
-            &operation,
-            rx.checked_add(tx).ok_or_else(invalid)?,
-        );
+        let actual = rx.checked_add(tx).ok_or_else(invalid)?;
+        let (outcome, evidence) = if let Some(scope) = &qualification {
+            match lab_traffic::finish_recorded(&network, &operation, actual) {
+                Ok(write) => (Ok(()), (|| {
+                    let row = json!({"schema":1,"scope":scope,"operation":operation,
+                        "reserved":limit,"received":rx,"sent":tx,"storage_ok":result.is_ok(),"write":write});
+                    dir.create("mt013-quota-settled.json", &serde_json::to_vec(&row)?)
+                        .map_err(io::Error::other)
+                })()),
+                Err(error) => (Err(error), Ok(())),
+            }
+        } else {
+            (lab_traffic::finish(&network, &operation, actual), Ok(()))
+        };
         println!(
             "{}",
             json!({"wire_budget":limit,"wire_rx":rx,"wire_tx":tx,
                               "consent_generation":session.generation.to_string(),
                               "settled":outcome.is_ok()})
         );
+        if let Err(error) = &evidence {
+            eprintln!("provider quota evidence failed: {error}");
+        }
         match (result, outcome) {
             (Err(error), Err(settlement)) => Err(io::Error::other(format!(
                 "{error}. Traffic settlement: {settlement}"
             ))),
             (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Ok(())) => evidence,
         }
     });
     // All network I/O and file writes are synchronous. storage has dropped
