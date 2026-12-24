@@ -12,7 +12,9 @@ use crate::ownership::{
 };
 use kvalah_memory_lab::{
     BROKER_FAILURE_FILE, BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, ReadGrant,
-    SHORT_PROOF_LIMIT, campaign, planned_wire_window, short_campaign,
+    SHORT_PROOF_LIMIT,
+    broker_evidence::BROKER_MEMORY_LIMIT_BYTES,
+    campaign, planned_wire_window, short_campaign,
     short_pages::{self, Role, Selection},
     verify_page_proof,
 };
@@ -31,7 +33,6 @@ use std::{
 
 const SIZE: u64 = 3072;
 const MAX_PROOF: u64 = SHORT_PROOF_LIMIT;
-const BROKER_MEMORY: usize = 256 << 20;
 const BROKER_WINDOW: Duration = Duration::from_secs(72);
 
 #[derive(Deserialize)]
@@ -813,7 +814,7 @@ fn run_broker_job(
         arguments: &[OsStr::new("assemble-short")],
         environment: appcontainer::laboratory_environment(home)?,
         cpu_percent: cpu,
-        process_memory: BROKER_MEMORY,
+        process_memory: BROKER_MEMORY_LIMIT_BYTES,
     })?;
     let pid = child.pid();
     let launch = json!({
@@ -821,7 +822,7 @@ fn run_broker_job(
         "creation_ticks":child.creation_ticks().to_string(), "binary_sha256":broker.helper,
         "appcontainer_sid_sha256":lab::digest(child.sid_bytes()),
         "capabilities":0, "handles":0, "cpu_pct":cpu, "job_member_count":1,
-        "memory_limit_bytes":BROKER_MEMORY, "action":"assemble-short",
+        "memory_limit_bytes":BROKER_MEMORY_LIMIT_BYTES, "action":"assemble-short",
         "no_child_process_creation":true, "detached":true,
         "generation":generation, "boot_ms":kvalah_platform::kernel_uptime_ms(),
         "before_resume_ns":child.before_resume().0, "denial_controls_present":true,
@@ -1087,7 +1088,7 @@ fn native_broker_replays_archived_short_readings() -> io::Result<()> {
         arguments: &[OsStr::new("init")],
         environment: appcontainer::laboratory_environment(&home)?,
         cpu_percent: 25,
-        process_memory: BROKER_MEMORY,
+        process_memory: BROKER_MEMORY_LIMIT_BYTES,
     })?;
     init.drain(Instant::now() + Duration::from_secs(5))?;
     ensure(

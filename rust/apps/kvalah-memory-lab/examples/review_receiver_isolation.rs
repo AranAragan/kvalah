@@ -1,5 +1,5 @@
 //! Verify one receiver's original capture using an independent anchor.
-use kvalah_memory_lab::receiver_evidence;
+use kvalah_memory_lab::{CAMPAIGN_PROOF_LIMIT, broker_evidence, receiver_evidence};
 use std::{
     fs::File,
     io::{self, Read},
@@ -22,6 +22,19 @@ fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [mode, observations, certificate, seal, anchor] = args.as_slice()
+        && mode == "--broker"
+    {
+        let verified = broker_evidence::verify(
+            &read(Path::new(observations), 4096)?,
+            &read(Path::new(certificate), 1024)?,
+            &read(Path::new(seal), CAMPAIGN_PROOF_LIMIT as usize)?,
+            &serde_json::from_slice(&read(Path::new(anchor), 8192)?)?,
+        )?;
+        serde_json::to_writer(io::stdout().lock(), &verified)?;
+        println!();
+        return Ok(());
+    }
     if let [mode, record, certificate, pin] = args.as_slice()
         && mode == "--history"
     {

@@ -11,7 +11,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 const READ_WITNESS: &[u8] = b"Kvalah-MT01-fragment-read/v1\0";
 pub const RECEIVER_MEMORY_LIMIT_BYTES: usize = 256 << 20;
-const DENIAL_CONTROLS: [&str; 4] = [
+pub(crate) const DENIAL_CONTROLS: [&str; 4] = [
     "full_source",
     "alternate_path",
     "unrelated_file",
@@ -188,10 +188,18 @@ fn require(valid: bool, reason: &'static str) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, reason))
 }
 
-fn decimal_id(value: &str) -> bool {
+pub(crate) fn decimal_id(value: &str) -> bool {
     value
         .parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == value)
+}
+
+pub(crate) fn access_denials_match(denials: &[Value]) -> bool {
+    denials.len() == DENIAL_CONTROLS.len()
+        && denials
+            .iter()
+            .zip(DENIAL_CONTROLS)
+            .all(|(row, role)| row["role"] == role && row["source"] == "win32" && row["code"] == 5)
 }
 
 /// Verifies one receiver. Page application and campaign acceptance require
@@ -306,14 +314,7 @@ pub fn verify(
             && ready.generation == expected.generation
             && ready.identity == expected.receiver_cert_sha256
             && ready.denials == witness.denials
-            && witness.denials.len() == DENIAL_CONTROLS.len()
-            && witness
-                .denials
-                .iter()
-                .zip(DENIAL_CONTROLS)
-                .all(|(row, role)| {
-                    row["role"] == role && row["source"] == "win32" && row["code"] == 5
-                }),
+            && access_denials_match(&witness.denials),
         "receiver readiness or one of its four verified access denials is missing",
     )?;
     require(

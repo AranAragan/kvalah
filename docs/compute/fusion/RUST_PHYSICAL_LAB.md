@@ -201,6 +201,13 @@ broker, page seal and CUDA evidence.
 cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example review_receiver_isolation -- <peer-receiver-observations.ndjson> <peer-receiver.der> <independent-anchor.json>
 ~~~
 
+The same command reviews broker isolation with the independently anchored
+broker observation, certificate and signed page seal.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example review_receiver_isolation -- --broker <broker-observations.ndjson> <broker.der> <page-seal.json> <independent-broker-anchor.json>
+~~~
+
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON
 list of `{ "name": ..., "sha256": ... }` entries. The review checks the
