@@ -487,6 +487,11 @@ Native capture anchors may include `owner_stages` with
 `owner-*.json` files bound to the exact launch request. A verified drain remains visible
 when later reconciliation has an unknown outcome. Settlement and release
 appear only when their own milestones are present.
+The protected transfer writes `transfer-primary/transfer-admission.json`
+after acquiring the native transfer owner and committing its quota reservation.
+Set `transfer_admission_sha256` in the external capture anchors to verify that
+observation. Rust binds it to the exact launch request and replays the original
+reservation write.
 
 Native capture review recognizes the registered 32-question UI qualification
 through the same selection and receipt format as the launcher. It checks the

@@ -28,7 +28,7 @@ struct Milestone {
 
 #[derive(Serialize)]
 pub(super) struct Observation {
-    root_pid: u32,
+    pub(super) root_pid: u32,
     pub(super) exit_success: bool,
     terminal_qpc_ns: String,
     pub(super) quiescent_qpc_ns: Option<String>,

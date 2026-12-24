@@ -704,20 +704,27 @@ pub(super) fn execute(
         .iter()
         .map(|(_, key, amount)| (key.as_str(), *amount))
         .collect();
-    let capture = if capture {
+    let (capture, captured_request) = if capture {
         let archive = dir
             .child(&capture::directory_name(generation), false)
             .map_err(io::Error::other)?;
+        let request = archive
+            .read("LAUNCH-REQUEST.json", 8192)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
         archive
             .create_directory("transfer-primary")
             .map_err(io::Error::other)?;
-        Some(
-            archive
-                .child("transfer-primary", false)
-                .map_err(io::Error::other)?,
+        (
+            Some(
+                archive
+                    .child("transfer-primary", false)
+                    .map_err(io::Error::other)?,
+            ),
+            Some(lab::digest(&request)),
         )
     } else {
-        None
+        (None, None)
     };
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let setup = (|| {
@@ -738,8 +745,23 @@ pub(super) fn execute(
                 "desktop_sha256":plan.route.desktop,"route":plan.route_pin,
                 "available":available,"requests":reservations,"write":reserved,
                 "reserved_observed_qpc_ns":at.to_string()});
+            let reservation = serde_json::to_vec(&row)?;
             archive
-                .create("quota-reserved.json", &serde_json::to_vec(&row)?)
+                .create("quota-reserved.json", &reservation)
+                .map_err(io::Error::other)?;
+            let admitted = kvalah_platform::appcontainer::monotonic_ns()?;
+            let admission = json!({
+                "schema":1, "workload":"model-transfer", "generation":generation,
+                "owner_generation":lease.fence_generation(), "root_pid":std::process::id(),
+                "request_sha256":captured_request.as_deref().ok_or_else(invalid)?,
+                "config":config_pin, "route":plan.route_pin, "consent":session.receipt,
+                "reservation_sha256":lab::digest(&reservation), "observed_qpc_ns":admitted.to_string(),
+            });
+            archive
+                .create(
+                    crate::memory_evidence::capture_admission::MEMBER,
+                    &serde_json::to_vec(&admission)?,
+                )
                 .map_err(io::Error::other)
         })();
         if let Err(error) = recorded {

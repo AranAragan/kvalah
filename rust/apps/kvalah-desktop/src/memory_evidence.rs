@@ -1,5 +1,6 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
+pub(crate) mod capture_admission;
 mod capture_owner;
 pub(crate) mod compatibility;
 pub(crate) mod hosted_ci;
@@ -1523,6 +1524,7 @@ struct CaptureAnchors {
     accepted_sha256: Option<String>,
     phone_launch: Option<PhoneLaunchAnchors>,
     owner_stages: Option<capture_owner::Anchors>,
+    transfer_admission_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1541,6 +1543,8 @@ struct CaptureInspection {
     owner_observation: Option<capture_owner::Observation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_diagnostics: Option<NativeDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_admission: Option<capture_admission::Observation>,
 }
 
 fn authenticated_fragment_dispatch(event: &serde_json::Value, generation: &str) -> bool {
@@ -1721,6 +1725,20 @@ fn inspect_capture(
     let owner_drained = owner_observation
         .as_ref()
         .is_some_and(|observed| observed.quiescent_qpc_ns.is_some());
+    let transfer_admission = anchors
+        .transfer_admission_sha256
+        .as_deref()
+        .map(|pin| capture_admission::review(capture, binding, &anchors.request_sha256, pin))
+        .transpose()?;
+    if owner_observation
+        .as_ref()
+        .zip(transfer_admission.as_ref())
+        .is_some_and(|(owner, transfer)| owner.root_pid != transfer.root_pid)
+    {
+        return Err(invalid(
+            "native transfer admission belongs to another process",
+        ));
+    }
 
     let mut result = CaptureInspection {
         generation: generation.into(),
@@ -1734,6 +1752,7 @@ fn inspect_capture(
         phone_listener_observed_ms,
         owner_observation,
         native_diagnostics: None,
+        transfer_admission,
     };
     let Some(supervisor_pin) = &anchors.supervisor_sha256 else {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
@@ -2028,6 +2047,7 @@ mod tests {
             accepted_sha256: None,
             phone_launch: None,
             owner_stages: None,
+            transfer_admission_sha256: None,
         };
         assert!(
             inspect_capture(&capture, &anchors, None)?
@@ -2096,6 +2116,7 @@ mod tests {
             phone_listener_observed_ms: None,
             owner_observation: None,
             native_diagnostics: None,
+            transfer_admission: None,
         };
         result.record_dispatch(&[intent.as_slice(), stale.as_slice()].concat(), true, true);
         assert_eq!(result.full_run_started, None);
@@ -2123,6 +2144,7 @@ mod tests {
             accepted_sha256: None,
             phone_launch: None,
             owner_stages: None,
+            transfer_admission_sha256: None,
         };
         let observed = inspect_capture(&capture, &anchors, None)?;
         assert_eq!(observed.protected_work_started, Some(true));
@@ -2190,6 +2212,7 @@ mod tests {
                     accepted_sha256: None,
                     phone_launch: None,
                     owner_stages: None,
+                    transfer_admission_sha256: None,
                 },
                 None,
             )
@@ -2237,6 +2260,7 @@ mod tests {
                 listener_sha256: sha256(&sources.listener).to_string(),
             }),
             owner_stages: None,
+            transfer_admission_sha256: None,
         };
         create(phone_launch::ISSUED, &sources.issued)?;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
@@ -2295,6 +2319,7 @@ mod tests {
                 settled_sha256: None,
                 release_sha256: None,
             }),
+            transfer_admission_sha256: None,
         };
         let report = inspect_capture(&capture, &anchors, None)?;
         assert_eq!(report.local_job_empty, Some(true));
@@ -2399,6 +2424,7 @@ mod tests {
             accepted_sha256: Some(sha256(&raw).to_string()),
             phone_launch: None,
             owner_stages: None,
+            transfer_admission_sha256: None,
         };
         let observed = inspect_capture(&capture, &anchors, Some(&raw))?;
         assert_eq!(observed.full_run_started, Some(false));

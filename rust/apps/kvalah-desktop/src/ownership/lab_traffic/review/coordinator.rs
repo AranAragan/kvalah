@@ -123,6 +123,12 @@ fn verify_reserve(reserve: &Reserved, requests: &[(String, u64)]) -> io::Result<
     }
 }
 
+pub(crate) fn replay_reservation(raw: &[u8]) -> io::Result<()> {
+    let reserve: Reserved = serde_json::from_slice(raw)?;
+    verify_reserve(&reserve, &reserve.requests)?;
+    Ok(())
+}
+
 fn verify_timing(
     reserve: &Reserved,
     settled: &Settled,

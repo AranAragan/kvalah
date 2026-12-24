@@ -243,6 +243,11 @@ impl Lease {
         write(&self.directory, &self.fence)
     }
 
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    pub(crate) fn fence_generation(&self) -> u64 {
+        self.fence.generation
+    }
+
     pub(crate) fn start_meter(&mut self) -> io::Result<()> {
         budget::begin(&self.directory, self.fence.generation)?;
         self.metered = Some(Instant::now());
