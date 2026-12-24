@@ -287,6 +287,12 @@ impl Page {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StoreReadClock {
+    WindowsQpc,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreReadObservation {
@@ -295,26 +301,31 @@ pub struct StoreReadObservation {
     pub bytes: usize,
     pub started_ns: u64,
     pub finished_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock: Option<StoreReadClock>,
 }
 
 impl StoreReadObservation {
     #[cfg(windows)]
-    pub(crate) fn observed(
+    pub(crate) fn measure(
         object: &str,
-        bytes: &[u8],
-        started: std::time::Duration,
-        finished: std::time::Duration,
-    ) -> io::Result<Self> {
-        vector(bytes, &parse_id(object)?)?;
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<(Vec<u8>, Self)> {
+        use kvalah_platform::appcontainer::monotonic_ns;
+        let started = monotonic_ns()?;
+        let bytes = read()?;
+        let finished = monotonic_ns()?;
+        vector(&bytes, &parse_id(object)?)?;
         let result = Self {
             pid: std::process::id(),
             object: object.into(),
             bytes: bytes.len(),
-            started_ns: u64::try_from(started.as_nanos()).map_err(io::Error::other)?,
-            finished_ns: u64::try_from(finished.as_nanos()).map_err(io::Error::other)?,
+            started_ns: started,
+            finished_ns: finished,
+            clock: Some(StoreReadClock::WindowsQpc),
         };
         result.verify(std::process::id(), object)?;
-        Ok(result)
+        Ok((bytes, result))
     }
 
     pub fn verify(&self, pid: u32, object: &str) -> io::Result<()> {
@@ -326,6 +337,28 @@ impl StoreReadObservation {
                 && self.bytes == LEN
                 && self.started_ns <= self.finished_ns,
         )
+    }
+
+    pub fn verify_qpc_lifetime(
+        &self,
+        before_resume_ns: u64,
+        exit_observed_ns: u64,
+        job_empty_observed_ns: u64,
+    ) -> io::Result<()> {
+        if self.clock == Some(StoreReadClock::WindowsQpc)
+            && before_resume_ns > 0
+            && before_resume_ns <= self.started_ns
+            && self.started_ns <= self.finished_ns
+            && self.finished_ns <= exit_observed_ns
+            && exit_observed_ns <= job_empty_observed_ns
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fragment reading does not fit the observed AppContainer QPC lifetime",
+            ))
+        }
     }
 }
 
@@ -339,8 +372,17 @@ fn store_read_observation_checks_pid_object_size_and_clock_order() -> io::Result
         bytes: LEN,
         started_ns: 10,
         finished_ns: 20,
+        clock: None,
     };
     observed.verify(16, &first)?;
+    assert!(observed.verify_qpc_lifetime(10, 20, 21).is_err());
+    let legacy = serde_json::to_vec(&observed)?;
+    assert!(!String::from_utf8_lossy(&legacy).contains("clock"));
+    observed.clock = Some(StoreReadClock::WindowsQpc);
+    observed.verify_qpc_lifetime(9, 20, 21)?;
+    assert!(observed.verify_qpc_lifetime(11, 20, 21).is_err());
+    assert!(observed.verify_qpc_lifetime(9, 19, 21).is_err());
+    assert!(observed.verify_qpc_lifetime(9, 21, 20).is_err());
     assert!(observed.verify(17, &first).is_err());
     assert!(observed.verify(16, &"b".repeat(64)).is_err());
     observed.finished_ns = 8;

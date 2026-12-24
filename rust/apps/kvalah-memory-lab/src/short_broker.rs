@@ -19,7 +19,6 @@ use std::{
     io::{self, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Instant,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -198,7 +197,6 @@ pub(crate) fn assemble_short() -> io::Result<()> {
 }
 
 fn assemble_pages(phase: &mut &'static str) -> io::Result<()> {
-    let started = Instant::now();
     let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
     let request: BrokerRequest = serde_json::from_slice(&raw)?;
     check(request.selection != Selection::ScoreUiQualificationV1)?;
@@ -270,14 +268,12 @@ fn assemble_pages(phase: &mut &'static str) -> io::Result<()> {
             let object = hex(&id);
             let path = objects_root.join(role.name()).join(&object);
             plain(&path, false)?;
-            let before = started.elapsed();
-            let bytes = read_limited(&path, LEN as u64)?;
-            let after = started.elapsed();
-            if first_store_read.is_none() {
-                first_store_read = Some(StoreReadObservation::observed(
-                    &object, &bytes, before, after,
-                )?);
+            let read = || read_limited(&path, LEN as u64);
+            if first_store_read.is_some() {
+                return read();
             }
+            let (bytes, observation) = StoreReadObservation::measure(&object, read)?;
+            first_store_read = Some(observation);
             Ok(bytes)
         })?;
         let mut provenance = Vec::new();

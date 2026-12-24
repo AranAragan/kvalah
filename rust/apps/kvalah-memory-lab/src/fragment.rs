@@ -237,7 +237,7 @@ fn usb_short_rejects_a_different_plan_or_reservation() {
 }
 
 #[cfg(windows)]
-pub use receiver::{FragmentRead, FragmentReceiver, verify_fragment_read};
+pub use receiver::FragmentReceiver;
 
 #[cfg(windows)]
 pub(super) use receiver::receive_isolated;
@@ -248,12 +248,10 @@ mod receiver {
     use crate::{
         FragmentObservation, Identity, LEN, Pair, StorageAction, StorageLink, Store, WireQuota,
         bad, client, deny_files, planned_wire_window, read_limited,
+        receiver_evidence::{FragmentRead, FragmentReadWitness, witness_message},
         short_pages::StoreReadObservation,
     };
-    use ring::{
-        rand::SystemRandom,
-        signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
-    };
+    use ring::rand::SystemRandom;
     use serde_json::json;
     use std::{
         fs,
@@ -263,8 +261,6 @@ mod receiver {
         sync::mpsc,
         time::Instant,
     };
-    use x509_parser::prelude::{FromDer, X509Certificate};
-    const READ_WITNESS: &[u8] = b"Kvalah-MT01-fragment-read/v1\0";
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -278,72 +274,11 @@ mod receiver {
         pub denied: [String; 4],
     }
 
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct FragmentRead {
-        pub pid: u32,
-        pub run: String,
-        pub object: String,
-        pub generation: String,
-        pub protocol: String,
-        pub peer: String,
-        pub binding: String,
-        pub bytes: usize,
-        pub rx: u64,
-        pub tx: u64,
-        pub denials: Vec<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub objects: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        first_store_read: Option<StoreReadObservation>,
-    }
-
-    impl FragmentRead {
-        pub fn first_store_read(&self) -> Option<&StoreReadObservation> {
-            self.first_store_read.as_ref()
-        }
-
-        pub fn verify_first_store_read(&self, object: &str) -> io::Result<()> {
-            self.first_store_read
-                .as_ref()
-                .ok_or_else(bad)?
-                .verify(self.pid, object)
-        }
-    }
-
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct Witness {
-        fragment_read: FragmentRead,
-        signature: Vec<u8>,
-    }
-
-    fn witness_message(report: &FragmentRead) -> io::Result<Vec<u8>> {
-        let mut message = READ_WITNESS.to_vec();
-        message.extend(serde_json::to_vec(report)?);
-        Ok(message)
-    }
-
-    pub fn verify_fragment_read(cert: &[u8], record: &[u8]) -> io::Result<FragmentRead> {
-        check(record.len() <= 8192)?;
-        let witness: Witness = serde_json::from_slice(record)?;
-        let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
-        check(rest.is_empty() && witness.signature.len() <= 72)?;
-        let public = cert.public_key().subject_public_key.data.as_ref();
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
-            .verify(
-                &witness_message(&witness.fragment_read)?,
-                &witness.signature,
-            )
-            .map_err(|_| bad())?;
-        Ok(witness.fragment_read)
-    }
-
     #[cfg(test)]
     #[test]
     #[ignore = "private frozen archive for software-only Windows broker replay"]
     fn prepare_offline_broker_witnesses() -> io::Result<()> {
-        use crate::{identity::certificate, short_broker::BrokerRequest, vector};
+        use crate::{identity::certificate, short_broker::BrokerRequest, verify_fragment_read};
         use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 
         let archived =
@@ -398,15 +333,10 @@ mod receiver {
                 .as_ref()
                 .and_then(|list| list.first())
                 .ok_or_else(bad)?;
-            let digest = parse_id(object)?;
-            let started = Instant::now();
-            let before = started.elapsed();
-            let fragment = read_limited(&dest.join(object), LEN as u64)?;
-            let after = started.elapsed();
-            vector(&fragment, &digest)?;
-            report.first_store_read = Some(StoreReadObservation::observed(
-                object, &fragment, before, after,
-            )?);
+            let (_, observation) = StoreReadObservation::measure(object, || {
+                read_limited(&dest.join(object), LEN as u64)
+            })?;
+            report.first_store_read = Some(observation);
             report.pid = std::process::id();
             report.generation = fixture_generation.into();
 
@@ -420,7 +350,7 @@ mod receiver {
             let signature = signer
                 .sign(&rng, &witness_message(&report)?)
                 .map_err(|_| bad())?;
-            *witness = serde_json::to_value(Witness {
+            *witness = serde_json::to_value(FragmentReadWitness {
                 fragment_read: report,
                 signature: signature.as_ref().to_vec(),
             })?;
@@ -504,7 +434,8 @@ mod receiver {
         eprintln!(
             "{}",
             json!({"fragment_receiver_ready":true,"pid":std::process::id(),
-            "run":p.fragment.run(),"identity":p.identity,"denials":denials})
+            "run":p.fragment.run(),"identity":p.identity,"denials":denials,
+            "generation":p.generation,"ready_qpc_ns":kvalah_platform::appcontainer::monotonic_ns()?})
         );
         let pair = Pair::open_relayed(
             Relay {
@@ -546,16 +477,15 @@ mod receiver {
         )?;
         let store = Store::open(fresh)?;
         check(store.count == p.fragment.unique().len())?;
-        let mut first_store_read = None;
-        for id in reads {
-            let before = started.elapsed();
-            let actual = store.get(&parse_id(id)?)?.ok_or_else(bad)?;
-            let after = started.elapsed();
-            check(actual.len() == LEN)?;
-            if first_store_read.is_none() {
-                first_store_read =
-                    Some(StoreReadObservation::observed(id, &actual, before, after)?);
-            }
+        let (first, remaining) = reads.split_first().ok_or_else(bad)?;
+        let (_, first_store_read) =
+            StoreReadObservation::measure(first, || store.get(&parse_id(first)?)?.ok_or_else(bad))?;
+        for id in remaining {
+            check(
+                store
+                    .get(&parse_id(id)?)?
+                    .is_some_and(|actual| actual.len() == LEN),
+            )?;
         }
         let (rx, tx) = quota.traffic();
         let proof = FragmentRead {
@@ -571,7 +501,7 @@ mod receiver {
             tx,
             denials,
             objects: matches!(p.fragment, ReadGrant::Short(_)).then(|| reads.to_vec()),
-            first_store_read,
+            first_store_read: Some(first_store_read),
         };
         let signature = me
             .signer
@@ -579,7 +509,7 @@ mod receiver {
             .map_err(|_| bad())?;
         eprintln!(
             "{}",
-            serde_json::to_string(&Witness {
+            serde_json::to_string(&FragmentReadWitness {
                 fragment_read: proof,
                 signature: signature.as_ref().to_vec()
             })?

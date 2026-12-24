@@ -781,6 +781,10 @@ fn run_broker_job(
 ) -> io::Result<BrokerJob> {
     let (cpu, latest) = budget;
     guard(LabRole::Read)?;
+    ensure(
+        broker.denied.iter().all(|path| Path::new(path).is_file()),
+        "broker denial controls are missing before launch",
+    )?;
     let image = home.join("kvalah-memory-lab.exe");
     // Deny concurrent writes or replacement while Windows opens the checked image.
     let image_lock = fs::OpenOptions::new()
@@ -820,9 +824,10 @@ fn run_broker_job(
         "memory_limit_bytes":BROKER_MEMORY, "action":"assemble-short",
         "no_child_process_creation":true, "detached":true,
         "generation":generation, "boot_ms":kvalah_platform::kernel_uptime_ms(),
+        "before_resume_ns":child.before_resume().0, "denial_controls_present":true,
     });
     eprintln!("{launch}");
-    let (result, drained) = loop {
+    let (result, drained, exit_observed_ns) = loop {
         let status = guard(LabRole::Read).and_then(|()| {
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -835,6 +840,7 @@ fn run_broker_job(
         match status {
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             Ok(Some(code)) => {
+                let exit_observed_ns = appcontainer::monotonic_ns();
                 let drained = child.drain(deadline)?;
                 let result = if code == 0 {
                     Ok(())
@@ -843,12 +849,12 @@ fn run_broker_job(
                         "isolated short broker exited with status {code}"
                     )))
                 };
-                break (result, drained);
+                break (result, drained, Some(exit_observed_ns?));
             }
             Err(error) => {
                 // Cleanup has its own finite observation window. Launch permission has expired.
                 let drained = child.terminate(Instant::now() + Duration::from_secs(3))?;
-                break (Err(error), drained);
+                break (Err(error), drained, None);
             }
         }
     };
@@ -856,7 +862,8 @@ fn run_broker_job(
         "appcontainer_terminal":true, "pid":pid, "exit":child.try_wait()?.ok_or_else(invalid)?,
         "job_member_count":drained.members, "job_active":0, "job_drained":true,
         "job_rechecks":drained.rechecks, "generation":generation,
-        "boot_ms":kvalah_platform::kernel_uptime_ms(),
+        "boot_ms":kvalah_platform::kernel_uptime_ms(), "exit_observed_ns":exit_observed_ns,
+        "job_empty_observed_ns":appcontainer::monotonic_ns()?,
     });
     eprintln!("{terminal}");
     if result.is_err() {
@@ -978,7 +985,16 @@ fn assemble(
         result,
     } = run_broker_job(&run.route.broker, broker, generation, budget, guard)?;
     Ok((|| {
+        let observations = capture.map(|capture| {
+            capture.create(
+                "broker-observations.ndjson",
+                format!("{launch}\n{terminal}\n").as_bytes(),
+            )
+        });
         result?;
+        if let Some(written) = observations {
+            written.map_err(io::Error::other)?;
+        }
         let directory = broker.join("pages-ready");
         let seal = read_regular(&directory.join("proof.json"), run.proof_limit())?;
         let proof = verify_page_proof(&run.broker_certificate, &seal)?;
@@ -999,6 +1015,13 @@ fn assemble(
         let store_read: short_pages::StoreReadObservation =
             serde_json::from_value(proof["first_store_read"].clone())?;
         store_read.verify(pid, &first.object)?;
+        store_read.verify_qpc_lifetime(
+            launch["before_resume_ns"].as_u64().ok_or_else(invalid)?,
+            terminal["exit_observed_ns"].as_u64().ok_or_else(invalid)?,
+            terminal["job_empty_observed_ns"]
+                .as_u64()
+                .ok_or_else(invalid)?,
+        )?;
         let bodies = run.check_pages(&proof, generation, &directory)?;
         if let Some(capture) = capture {
             capture

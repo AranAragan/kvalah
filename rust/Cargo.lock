@@ -1232,6 +1232,7 @@ name = "kvalah-memory-lab"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "kvalah-platform",
  "kvalah-transport",
  "ring",
  "serde",

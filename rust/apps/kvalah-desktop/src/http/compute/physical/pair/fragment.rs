@@ -9,6 +9,7 @@ use crate::ownership::{
 use kvalah_memory_lab::{
     FragmentRead, FragmentReceiver, ReadGrant,
     attempt_evidence::{FailureCode, Phase},
+    receiver_evidence::RECEIVER_MEMORY_LIMIT_BYTES,
 };
 use kvalah_platform::{OwnedProcess, appcontainer};
 use kvalah_protocol::hash::sha256_reader;
@@ -30,7 +31,6 @@ use std::{
 const SCOPE: &str = "mt01-fragment";
 const CONTEXT: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
 const RECEIVER_IMAGE: &str = "kvalah-memory-lab.exe";
-const RECEIVER_MEMORY: usize = 256 << 20;
 const RECEIVER_WINDOW: Duration = Duration::from_secs(72);
 pub(crate) const SANDBOX_WORKER: &str = "--memory-fragment-sandbox-worker";
 
@@ -206,6 +206,7 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
     require(
         request.generation == *generation
             && request.protocol == CONTEXT
+            && request.denied.iter().all(|path| Path::new(path).is_file())
             && matches!(
                 (scope.as_str(), &request.fragment),
                 (SCOPE, ReadGrant::Single(_))
@@ -255,7 +256,7 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
             arguments: &[OsStr::new("pull-isolated-fragment")],
             environment: appcontainer::laboratory_environment(&home)?,
             cpu_percent: cpu,
-            process_memory: RECEIVER_MEMORY,
+            process_memory: RECEIVER_MEMORY_LIMIT_BYTES,
         },
         deadline_ns,
     )?;
@@ -266,17 +267,22 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
             "appcontainer_launch":true,"pid":pid,"parent":std::process::id(),
             "creation_ticks":child.creation_ticks().to_string(),"binary_sha256":image_pin,
             "appcontainer_sid_sha256":lab::digest(child.sid_bytes()),"capabilities":0,
-            "handles":3,"cpu_pct":cpu,"job_member_count":1,"memory_limit_bytes":RECEIVER_MEMORY,
+            "handles":3,"cpu_pct":cpu,"job_member_count":1,"memory_limit_bytes":RECEIVER_MEMORY_LIMIT_BYTES,
             "action":"pull-isolated-fragment","no_child_process_creation":true,"detached":true,
             "generation":generation,"run":request.fragment.run(),"native_receiver_host":true,
-            "before_resume_ns":child.before_resume().0,
+            "before_resume_ns":child.before_resume().0,"denial_controls_present":true,
         })
     );
-    let (result, drained) = loop {
+    let (result, drained, exit_observed_ns) = loop {
         match authorize().and_then(|()| child.try_wait()) {
             Ok(Some(exit)) => {
+                let exit_observed_ns = appcontainer::monotonic_ns();
                 let drained = child.drain(end)?;
-                break (require(exit == 0, "isolated receiver failed"), drained);
+                break (
+                    require(exit == 0, "isolated receiver failed"),
+                    drained,
+                    Some(exit_observed_ns?),
+                );
             }
             Ok(None) => {
                 thread::sleep(
@@ -285,7 +291,7 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
             }
             Err(error) => {
                 let drained = child.terminate(Instant::now() + Duration::from_secs(3))?;
-                break (Err(error), drained);
+                break (Err(error), drained, None);
             }
         }
     };
@@ -296,7 +302,7 @@ pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result
             "exit":child.try_wait()?.ok_or_else(invalid)?,"job_member_count":drained.members,
             "job_active":0,"job_drained":true,"job_rechecks":drained.rechecks,
             "generation":generation,"run":request.fragment.run(),"native_receiver_host":true,
-            "job_empty_observed_ns":appcontainer::monotonic_ns()?,
+            "exit_observed_ns":exit_observed_ns,"job_empty_observed_ns":appcontainer::monotonic_ns()?,
         })
     );
     result
@@ -562,9 +568,11 @@ impl Events {
                 && launcher["handles"] == 3
                 && launcher["job_member_count"] == 1
                 && launcher["no_child_process_creation"] == true
+                && launcher["denial_controls_present"] == true
                 && launcher["binary_sha256"] == plan.helper
                 && ready["identity"] == lab::digest(leaf)
                 && ready["run"] == plan.fragment.run()
+                && ready["generation"] == generation
                 && ready["denials"].as_array().is_some_and(|rows| {
                     rows.len() == 4
                         && rows
@@ -939,7 +947,24 @@ pub(super) fn supervise(
         let first = plan.fragment.reads().first().ok_or_else(invalid)?;
         witness.verify_first_store_read(first)?;
         let launch = facts.launcher.ok_or_else(invalid)?;
+        let ready = facts.ready.ok_or_else(invalid)?;
         let terminal = facts.terminal.ok_or_else(invalid)?;
+        let read = witness.first_store_read().ok_or_else(invalid)?;
+        let resume_ns = launch["before_resume_ns"].as_u64().ok_or_else(invalid)?;
+        let ready_ns = ready["ready_qpc_ns"].as_u64().ok_or_else(invalid)?;
+        require(
+            resume_ns <= ready_ns
+                && ready_ns <= read.started_ns
+                && ready["denials"] == json!(witness.denials),
+            "fragment receiver readiness or denial evidence conflicts with the signed read",
+        )?;
+        read.verify_qpc_lifetime(
+            resume_ns,
+            terminal["exit_observed_ns"].as_u64().ok_or_else(invalid)?,
+            terminal["job_empty_observed_ns"]
+                .as_u64()
+                .ok_or_else(invalid)?,
+        )?;
         require(
             terminal["pid"] == launch["pid"]
                 && terminal["generation"] == generation
@@ -948,13 +973,6 @@ pub(super) fn supervise(
                 && terminal["exit"] == 0
                 && terminal["job_active"] == 0
                 && terminal["job_drained"] == true
-                && terminal["job_empty_observed_ns"]
-                    .as_u64()
-                    .is_some_and(|ended| {
-                        launch["before_resume_ns"]
-                            .as_u64()
-                            .is_some_and(|started| started <= ended)
-                    })
                 && launch["pid"].as_u64() == Some(u64::from(witness.pid))
                 && witness.run == plan.fragment.run()
                 && witness.object == plan.fragment.subject()?

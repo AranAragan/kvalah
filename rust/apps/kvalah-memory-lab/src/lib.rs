@@ -19,6 +19,7 @@ pub mod offload_accounting;
 pub mod offload_routing;
 pub mod pilot_inputs;
 pub mod pilot_score;
+pub mod receiver_evidence;
 pub mod registered_storage;
 #[cfg(windows)]
 mod short_broker;
@@ -33,9 +34,10 @@ pub mod traffic_evidence;
 pub mod ui_evidence;
 pub mod ui_qualification;
 #[cfg(windows)]
-pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
+pub use fragment::FragmentReceiver;
 use identity::Identity;
 use kvalah_transport::duplex::{Pair, WireQuota, poll_io};
+pub use receiver_evidence::{FragmentRead, verify_fragment_read};
 use ring::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},

@@ -189,6 +189,18 @@ reference. The replay checks 32 pages and 128 scores offline.
 cargo +1.89.0 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score -- --ignored --exact
 ~~~
 
+Each protected receiver capture retains the original launch, readiness, signed
+read and terminal records. The offline review uses the independently anchored
+generation, read grant, parent PID, image and token digests, certificate pins
+and capture digest. The read must fit between process resume and exit in the
+same Windows QPC clock. Older signed records without the shared clock retain
+their signature history. The complete isolation decision also requires the
+broker, page seal and CUDA evidence.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example review_receiver_isolation -- <peer-receiver-observations.ndjson> <peer-receiver.der> <independent-anchor.json>
+~~~
+
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON
 list of `{ "name": ..., "sha256": ... }` entries. The review checks the
