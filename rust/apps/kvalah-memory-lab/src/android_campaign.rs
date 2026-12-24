@@ -150,28 +150,49 @@ fn pending(purpose: Purpose) -> io::Result<(Pending, u64)> {
     Ok((doc, limit))
 }
 
-pub(super) fn ready(purpose: Purpose) -> io::Result<()> {
+pub(super) fn ready(
+    purpose: Purpose,
+    generation: &str,
+    observed_ms: &str,
+    remaining_bytes: &str,
+) -> io::Result<()> {
+    let exact_count = |value: &str| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|count| count.to_string() == value)
+            .ok_or_else(bad)
+    };
+    let observed_ms = exact_count(observed_ms)?;
+    let remaining_bytes = exact_count(remaining_bytes)?;
     let (doc, limit) = pending(purpose)?;
-    check(!Path::new(&purpose.consumption(&doc.generation)).try_exists()?)?;
+    check(
+        doc.generation == generation
+            && remaining_bytes >= limit
+            && !Path::new(&purpose.consumption(&doc.generation)).try_exists()?,
+    )?;
     let pin = hex(&hash(&Identity::load(false)?.cert));
     let binary = std::env::current_exe()?;
     check(fs::metadata(&binary)?.len() <= 64 * 1024 * 1024)?;
     let image = hex(&hash(&fs::read(binary)?));
     let read_grant = doc.grant.subject()?;
-    let proof = campaign_readiness::sign_local_observation(LocalObservation {
-        role: Role::S21,
-        scope: &doc.scope,
-        generation: &doc.generation,
-        device: Device {
-            pin: &pin,
-            binary: &image,
-            planned_bytes: limit,
-            read_grant: Some(&read_grant),
+    let proof = campaign_readiness::sign_measured_local_observation(
+        LocalObservation {
+            role: Role::S21,
+            scope: &doc.scope,
+            generation: &doc.generation,
+            device: Device {
+                pin: &pin,
+                binary: &image,
+                planned_bytes: limit,
+                read_grant: Some(&read_grant),
+            },
+            expires_ms: doc.expires_ms,
+            remaining_bytes,
+            debt_percent_ms: None,
         },
-        expires_ms: doc.expires_ms,
-        remaining_bytes: doc.remaining_bytes,
-        debt_percent_ms: None,
-    })?;
+        observed_ms,
+    )?;
     let mut output = io::stdout().lock();
     output.write_all(&proof)?;
     output.write_all(b"\n")

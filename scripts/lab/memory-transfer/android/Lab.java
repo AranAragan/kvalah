@@ -59,6 +59,7 @@ public final class Lab extends Activity {
     private static final String STOP = "lab.kvalah.mt01.STOP";
     private static final String CAMPAIGN = "lab.kvalah.mt01.CAMPAIGN";
     private static final String CAMPAIGN_START = "lab.kvalah.mt01.CAMPAIGN_START";
+    private static final String CAMPAIGN_REFRESH = "lab.kvalah.mt01.CAMPAIGN_REFRESH";
     private static final String USB = "lab.kvalah.mt01.USB";
     private static final String SHORT = "lab.kvalah.mt01.SHORT_READ";
     private static final String CACHE_QUALIFICATION = "lab.kvalah.mt01.CACHE_QUALIFICATION_V1";
@@ -259,6 +260,12 @@ public final class Lab extends Activity {
             return true;
         }
 
+        boolean permitsRefresh(String run, String active, String listening, long elapsed, long wall) {
+            return active != null && active.equals(run) && listening == null && pending == null
+                    && runs.contains(active) && purpose != UsbPurpose.CACHE_QUALIFICATION
+                    && live(elapsed,wall);
+        }
+
         boolean accept(String run, long elapsed, long wall) {
             return accept(run,elapsed,wall,UsbPurpose.SERIES);
         }
@@ -358,6 +365,13 @@ public final class Lab extends Activity {
                         setResult(0,prefix + phonePin,null);
                     }
                 }
+                return;
+            }
+            if ("refresh-readiness".equals(op) && running && readiness != null
+                    && series.permitsRefresh(run,activeRun,listenerRun,now,wall)) {
+                startService(new Intent(Lab.this,SessionService.class).setAction(CAMPAIGN_REFRESH)
+                        .putExtra("usb_run",run));
+                setResult(0,"submitted",null);
                 return;
             }
             boolean start = ("start".equals(op) && series.purpose == UsbPurpose.SERIES)
@@ -723,7 +737,9 @@ public final class Lab extends Activity {
         private long lastHeartbeat;
         private int startId;
         private CampaignRequest campaign;
+        private String campaignGeneration;
         private long campaignWire;
+        private boolean observingCampaign;
         private boolean checkingStart;
         private boolean readyForStart;
         private boolean transferStarted;
@@ -993,9 +1009,6 @@ public final class Lab extends Activity {
         }
 
         private void armCampaign(CampaignRequest request) throws Exception {
-            if (!power.isInteractive() || getSystemService(KeyguardManager.class).isDeviceLocked()) {
-                throw new IOException("campaign_keyguard");
-            }
             boolean uiOnly = uiQualification();
             if (uiOnly && (request.cache != 0 || uiConsumed(this))) {
                 throw new IOException("ui_qualification_unavailable");
@@ -1006,6 +1019,9 @@ public final class Lab extends Activity {
             int count = uiOnly ? UI_READ_COUNT : request.cache == 0 ? 449 : 114;
             if (reads.length() != count) throw new IOException("campaign_reads");
             campaignWire = uiOnly ? UI_WIRE_BOUND : (1L << 20) + (reads.length() + 1L) * 6656;
+            long observedAt = System.currentTimeMillis();
+            if (!unlocked(this)) throw new IOException("campaign_keyguard");
+            allowed(false);
             long available = traffic.available();
             if (available < campaignWire) throw new IOException("traffic_quota");
             long token = new SecureRandom().nextLong();
@@ -1014,13 +1030,42 @@ public final class Lab extends Activity {
                     .put("reads",reads);
             if (uiOnly) grant.put("ui_qualification",UI_REGISTRATION);
             else grant.put("cache",request.cache);
-            JSONObject armed = new JSONObject().put("scope",request.scope).put("generation",Long.toUnsignedString(token))
+            campaignGeneration = Long.toUnsignedString(token);
+            JSONObject armed = new JSONObject().put("scope",request.scope).put("generation",campaignGeneration)
                     .put("grant",grant).put("expires_ms",request.expires).put("remaining_bytes",available);
             writePrivate(this,armedFile(),armed.toString().getBytes(StandardCharsets.UTF_8));
+            observeCampaign(request,observedAt,available);
+        }
+
+        private void refreshCampaign(String run) {
+            long observedAt = System.currentTimeMillis();
+            if (!running || closing || campaign == null || observingCampaign || checkingStart || transferStarted
+                    || observedAt >= campaign.expires || !series.permitsRefresh(
+                            run,activeRun,listenerRun,SystemClock.elapsedRealtime(),observedAt)) return;
+            try {
+                if (!unlocked(this)) throw new IOException("campaign_keyguard");
+                allowed(false);
+                observeCampaign(campaign,observedAt,null);
+            } catch (IOException denied) {
+                requestStop("campaign_observation");
+            }
+        }
+
+        private void observeCampaign(CampaignRequest request, long observedAt, Long initialAvailable) {
+            final boolean uiOnly = uiQualification();
+            final String generation = campaignGeneration;
+            final long requiredWire = campaignWire;
+            final TrafficBudget account = traffic;
+            observingCampaign = true;
+            readyForStart = false;
+            readiness = null;
             new Thread(() -> {
                 String signed = null;
                 try {
-                    Process proof = child(this,uiOnly ? "ui-mobile-ready" : "campaign-mobile-ready");
+                    long available = initialAvailable == null ? account.available() : initialAvailable;
+                    if (available < requiredWire) throw new IOException("traffic_quota");
+                    Process proof = child(this,uiOnly ? "ui-mobile-ready" : "campaign-mobile-ready",
+                            generation,Long.toString(observedAt),Long.toString(available));
                     if (!proof.waitFor(5,TimeUnit.SECONDS)) {
                         proof.destroyForcibly();
                     } else if (proof.exitValue() == 0) {
@@ -1035,14 +1080,16 @@ public final class Lab extends Activity {
                 final String observed = signed;
                 main.post(() -> {
                     if (!running || closing || campaign != request) return;
-                    if (observed == null) {
+                    observingCampaign = false;
+                    if (observed == null || !unlocked(this) || (activeRun != null &&
+                            !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis()))) {
                         requestStop("campaign_observation");
                         return;
                     }
                     readyForStart = true;
                     status = uiOnly ? "Проверка интерфейса. Ожидание допуска MSI"
                             : "Согласие MT01.3 выдано. Ожидание допуска MSI";
-                    record("campaign_ready",-1);
+                    if (initialAvailable != null) record("campaign_ready",-1);
                     if (activeRun == null) android.util.Log.i("KvalahMT013Ready",observed);
                     else readiness = Base64.encodeToString(observed.getBytes(StandardCharsets.UTF_8),Base64.NO_WRAP);
                 });
@@ -1149,6 +1196,11 @@ public final class Lab extends Activity {
             startId = id;
             String action = intent == null ? null : intent.getAction();
             String usbRun = intent == null ? null : intent.getStringExtra("usb_run");
+            if (CAMPAIGN_REFRESH.equals(action)) {
+                if (!running) stopSelf(id);
+                else refreshCampaign(usbRun);
+                return START_NOT_STICKY;
+            }
             if (CAMPAIGN_START.equals(action)) {
                 if (!running) stopSelf(id);
                 else if (java.util.Objects.equals(activeRun,usbRun)) startCampaign(intent.getStringExtra("mt013_start"));
@@ -1185,6 +1237,8 @@ public final class Lab extends Activity {
             readiness = null;
             qa = START_QUOTA.equals(action);
             campaign = null;
+            campaignGeneration = null;
+            observingCampaign = false;
             checkingStart = false;
             readyForStart = false;
             transferStarted = false;

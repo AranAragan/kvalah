@@ -840,8 +840,17 @@ pub fn cli() -> io::Result<()> {
     {
         use android_campaign::Purpose::{Campaign, UiQualification};
         match args.as_slice() {
-            [flag] if flag == "campaign-mobile-ready" => return android_campaign::ready(Campaign),
-            [flag] if flag == "ui-mobile-ready" => return android_campaign::ready(UiQualification),
+            [flag, generation, observed_ms, remaining] if flag == "campaign-mobile-ready" => {
+                return android_campaign::ready(Campaign, generation, observed_ms, remaining);
+            }
+            [flag, generation, observed_ms, remaining] if flag == "ui-mobile-ready" => {
+                return android_campaign::ready(
+                    UiQualification,
+                    generation,
+                    observed_ms,
+                    remaining,
+                );
+            }
             [flag, pin, limit] if flag == "campaign-mobile-check" || flag == "ui-mobile-check" => {
                 let purpose = if flag == "ui-mobile-check" {
                     UiQualification

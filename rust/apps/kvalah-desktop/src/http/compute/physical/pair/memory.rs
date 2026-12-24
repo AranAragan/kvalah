@@ -350,6 +350,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             "--memory-ui-qualification-consent"
                 | "--memory-ui-qualification-preflight"
                 | "--memory-ui-qualification-phone-status"
+                | "--memory-ui-qualification-phone-refresh"
                 | "--memory-ui-qualification-observation-request"
                 | "--memory-ui-qualification-observe"
                 | "--memory-ui-qualification-review-readiness"
@@ -375,6 +376,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-campaign-observation-request"
                 | "--memory-campaign-assemble-readiness"
                 | "--memory-campaign-phone-start"
+                | "--memory-campaign-phone-refresh"
         )
     );
     let protected = short_command || campaign_command || ui_command;
@@ -715,6 +717,27 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         check(current.generation == session.generation && current.receipt == session.receipt)?;
         serde_json::to_writer(io::stdout().lock(), &status)?;
         println!();
+        return Ok(());
+    }
+    if matches!(
+        mode.to_str(),
+        Some("--memory-ui-qualification-phone-refresh" | "--memory-campaign-phone-refresh")
+    ) {
+        let _transition = transition_lock(&d)?;
+        let current = lab::check(path, &pinning, &scope, false)?;
+        check(
+            current.generation == session.generation
+                && current.receipt == session.receipt
+                && !path.join("short-network-consumed").try_exists()?
+                && !path.join("consumed").try_exists()?
+                && !path.join("mt013-phone-start-issued").try_exists()?,
+        )?;
+        let admission = short::prepare(path, &d, &plan)?;
+        admission.refresh_phone_observation(&root, &plan, &current)?;
+        println!(
+            "{}",
+            json!({"generation": current.generation.to_string(), "refresh_submitted": true})
+        );
         return Ok(());
     }
     let ui_observation = mode == "--memory-ui-qualification-observe";

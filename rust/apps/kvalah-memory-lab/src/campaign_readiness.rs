@@ -370,10 +370,28 @@ pub struct LocalObservation<'a> {
 /// This API uses only the existing current-directory identity. It neither grants
 /// a session nor exports the identity's private key.
 pub fn sign_local_observation(sample: LocalObservation<'_>) -> io::Result<Vec<u8>> {
-    let observed_ms = wall_time_ms()?;
+    sign_measured_local_observation(sample, wall_time_ms()?)
+}
+
+pub(crate) fn sign_measured_local_observation(
+    sample: LocalObservation<'_>,
+    observed_ms: u64,
+) -> io::Result<Vec<u8>> {
+    let now_ms = wall_time_ms()?;
+    let (row, pin) = measured_observation(sample, observed_ms, now_ms)?;
+    sign_payload(OBSERVATION, &row, pin)
+}
+
+fn measured_observation<'a>(
+    sample: LocalObservation<'a>,
+    observed_ms: u64,
+    now_ms: u64,
+) -> io::Result<(Observation, &'a str)> {
     check(
         valid_generation(sample.generation)
-            && sample.expires_ms > observed_ms
+            && observed_ms <= now_ms
+            && now_ms - observed_ms <= MAX_OBSERVATION_AGE_MS
+            && sample.expires_ms > now_ms
             && sample.expires_ms - observed_ms <= 1_500_000
             && sample.device.planned_bytes > 0
             && sample.remaining_bytes >= sample.device.planned_bytes,
@@ -396,7 +414,7 @@ pub fn sign_local_observation(sample: LocalObservation<'_>) -> io::Result<Vec<u8
         debt_percent_ms: sample.debt_percent_ms,
         read_grant: sample.device.read_grant.map(str::to_owned),
     };
-    sign_payload(OBSERVATION, &row, sample.device.pin)
+    Ok((row, sample.device.pin))
 }
 
 fn valid_generation(raw: &str) -> bool {
@@ -588,6 +606,32 @@ mod tests {
         assert!(approved_evidence(&forged, &trusted, now_ms).is_err());
         assert!(approved_evidence(&good, &trusted, approval.expires_ms).is_err());
         assert!(approved_evidence(&good, &trusted, now_ms - 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn measured_readiness_preserves_capture_time_and_rejects_stale_samples() -> io::Result<()> {
+        let pin = "4".repeat(64);
+        let sample = || LocalObservation {
+            role: Role::S21,
+            scope: &pin,
+            generation: "21",
+            device: Device {
+                pin: &pin,
+                binary: &pin,
+                planned_bytes: 32,
+                read_grant: Some(&pin),
+            },
+            expires_ms: 40_000,
+            remaining_bytes: 64,
+            debt_percent_ms: None,
+        };
+        let (valid, _) = measured_observation(sample(), 10_000, 15_000)?;
+        assert_eq!(valid.observed_ms, 10_000);
+        assert_eq!(valid.remaining_bytes, 64);
+        assert!(measured_observation(sample(), 10_000, 15_001).is_err());
+        assert!(measured_observation(sample(), 15_001, 15_000).is_err());
+        assert!(measured_observation(sample(), 39_000, 40_000).is_err());
         Ok(())
     }
 

@@ -79,10 +79,18 @@ public final class SeriesCheck {
         expect(!s.take(first,scope,w,e,w,ui));
         expect(!s.take("0000000000000000",scope,w+900000,e,w,ui));
         expect(s.take(first,scope,w+900000,e,w,ui));
+        expect(!s.permitsRefresh(first,first,null,e,w));
         expect(!s.accept(first,e,w,cache));
         expect(s.accept(first,e,w,ui));
+        expect(s.permitsRefresh(first,first,null,e,w));
+        expect(s.permitsRefresh(first,first,null,e+6000,w+6000));
+        expect(!s.permitsRefresh("0011223344556678",first,null,e,w));
+        expect(!s.permitsRefresh(first,null,null,e,w));
+        expect(!s.permitsRefresh(first,first,first,e,w));
+        expect(s.campaigns == 0 && s.shortUsed && s.pending == null);
         expect(!s.take("0011223344556678","a".repeat(64),w+900000,e,w,ui));
         s.revoke();
+        expect(!s.permitsRefresh(first,first,null,e,w));
         expect(!s.accept(first,e,w,ui));
         System.out.println("Series checks passed: " + checks);
     }

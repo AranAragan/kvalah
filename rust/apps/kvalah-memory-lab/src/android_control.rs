@@ -39,23 +39,37 @@ fn base64(value: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
     Ok(decoded)
 }
 
-pub fn status(raw: &str, pin: &str, run: Option<&str>) -> io::Result<Status> {
-    if !parse_id(pin).is_ok_and(|bytes| hex(&bytes) == pin)
-        || run.is_some_and(|id| !run_id(id))
-        || raw.len() > 16 * 1024
-    {
-        return Err(invalid("USB status has invalid independent bounds"));
+fn broadcast_reply(raw: &str) -> io::Result<(&str, &str)> {
+    if raw.len() > 16 * 1024 {
+        return Err(invalid("Android controller response exceeds its bound"));
     }
     let mut replies = raw
         .trim()
         .lines()
         .filter_map(|line| line.strip_prefix("Broadcast completed: result="));
-    let (result, data) = replies
+    replies
         .next()
         .filter(|_| replies.next().is_none())
         .and_then(|reply| reply.split_once(", data=\""))
         .and_then(|(result, data)| Some((result, data.strip_suffix('"')?)))
-        .ok_or_else(|| invalid("Android controller has no unique response"))?;
+        .ok_or_else(|| invalid("Android controller has no unique response"))
+}
+
+pub fn verify_submission(raw: &str) -> io::Result<()> {
+    if broadcast_reply(raw)? != ("0", "submitted") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Android controller did not queue the request",
+        ));
+    }
+    Ok(())
+}
+
+pub fn status(raw: &str, pin: &str, run: Option<&str>) -> io::Result<Status> {
+    if !parse_id(pin).is_ok_and(|bytes| hex(&bytes) == pin) || run.is_some_and(|id| !run_id(id)) {
+        return Err(invalid("USB status has invalid independent bounds"));
+    }
+    let (result, data) = broadcast_reply(raw)?;
     if matches!(result, "0" | "2") && data == "checking" {
         return Ok(Status::Checking);
     }
@@ -118,6 +132,17 @@ pub fn status(raw: &str, pin: &str, run: Option<&str>) -> io::Result<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_submission_is_not_readiness_or_a_listener() -> io::Result<()> {
+        let reply = "Broadcast completed: result=0, data=\"submitted\"\n";
+        verify_submission(reply)?;
+        assert!(verify_submission(&reply.repeat(2)).is_err());
+        assert!(verify_submission("Broadcast completed: result=1, data=\"submitted\"").is_err());
+        assert!(verify_submission("Broadcast completed: result=0, data=\"listening\"").is_err());
+        assert!(status(reply, &"4".repeat(64), Some("0123456789abcdef")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn usb_status_keeps_ui_consent_and_listening_distinct() -> io::Result<()> {

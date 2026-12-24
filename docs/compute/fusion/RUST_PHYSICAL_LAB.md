@@ -473,6 +473,16 @@ four original signed envelopes in the disposable profile as
 `kvalah-desktop <profile> --memory-campaign-assemble-readiness` to check and
 publish the readiness file. Each observation must be at most 5,000 ms old.
 The native authority rechecks the bundle at the execution boundary.
+Before a start token has been issued, a waiting handset can take a fresh
+observation for the same generation. Use
+`kvalah-desktop <profile> --memory-campaign-phone-refresh` for a campaign,
+or `--memory-ui-qualification-phone-refresh` for the registered UI scope.
+The command acknowledges a queued USB request. Read the resulting signed
+observation and independently verify it with the other three current
+observations. The service keeps the original generation, rereads local
+telemetry and available quota, and signs with the original measurement time.
+Refresh consumes no extra slot and does not open a listener.
+
 
 The Windows lab requests NVML telemetry from an owned sensor process. Its
 preparation covers driver loading and device lookup. Every requested sample has

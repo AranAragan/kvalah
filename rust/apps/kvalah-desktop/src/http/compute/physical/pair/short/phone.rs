@@ -275,8 +275,13 @@ fn verify_unlocked(enrolled: &Enrollment, deadline: Instant) -> io::Result<()> {
     )
 }
 
-fn usb_status(enrolled: &Enrollment, deadline: Instant, run: &str) -> io::Result<Status> {
-    let reply = shell(
+fn usb_observation(
+    enrolled: &Enrollment,
+    deadline: Instant,
+    run: &str,
+    refresh: bool,
+) -> io::Result<String> {
+    shell(
         enrolled,
         deadline,
         &[
@@ -289,13 +294,56 @@ fn usb_status(enrolled: &Enrollment, deadline: Instant, run: &str) -> io::Result
             PACKAGE,
             "--es",
             "op",
-            "status",
+            if refresh {
+                "refresh-readiness"
+            } else {
+                "status"
+            },
             "--es",
             "mt013_run",
             run,
         ],
-    )?;
+    )
+}
+
+fn usb_status(enrolled: &Enrollment, deadline: Instant, run: &str) -> io::Result<Status> {
+    let reply = usb_observation(enrolled, deadline, run, false)?;
     android_control::status(&reply, &enrolled.peer, Some(run))
+}
+
+fn verify_usb_attachment(enrolled: &Enrollment, deadline: Instant) -> io::Result<()> {
+    ensure(
+        adb_query(enrolled, deadline, &["-d"], &["get-serialno"])?.trim() == enrolled.serial,
+        "enrolled S21 has no authorized USB transport",
+    )
+}
+
+pub(super) fn refresh_observation(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    protocol: &str,
+    session: &lab::Session,
+) -> io::Result<()> {
+    ensure(
+        expected.fragment.planned_role() == Some(Role::S21)
+            && matches!(
+                expected.fragment,
+                ReadGrant::Campaign(_) | ReadGrant::UiQualification(_)
+            ),
+        "S21 refresh requires the current protected read grant",
+    )?;
+    let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
+    verify_usb_attachment(&enrolled, deadline)?;
+    verify_unlocked(&enrolled, deadline)?;
+    let run = expected.fragment.run();
+    ensure(
+        matches!(
+            usb_status(&enrolled, deadline, run)?,
+            Status::SignedObservation { .. }
+        ),
+        "no pending scoped S21 observation to refresh",
+    )?;
+    android_control::verify_submission(&usb_observation(&enrolled, deadline, run, true)?)
 }
 
 pub(super) fn qualification_status(
@@ -310,11 +358,10 @@ pub(super) fn qualification_status(
     )?;
     let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
     ensure(
-        expected.fragment.planned_role() == Some(Role::S21)
-            && adb_query(&enrolled, deadline, &["-d"], &["get-serialno"])?.trim()
-                == enrolled.serial,
-        "enrolled UI phone has no authorized USB transport",
+        expected.fragment.planned_role() == Some(Role::S21),
+        "UI phone status requires the S21 role",
     )?;
+    verify_usb_attachment(&enrolled, deadline)?;
     verify_unlocked(&enrolled, deadline)?;
     usb_status(&enrolled, deadline, expected.fragment.run())
 }

@@ -317,6 +317,16 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
 }
 
 impl Admission {
+    pub(super) fn refresh_phone_observation(
+        &self,
+        authority: &Directory,
+        recipe: &Spec,
+        session: &lab::Session,
+    ) -> io::Result<()> {
+        let phone = self.route.peers.get(&Role::S21).ok_or_else(invalid)?;
+        phone::refresh_observation(authority, phone, &recipe.packet.protocol, session)
+    }
+
     pub(super) fn ui_phone_status(
         &self,
         authority: &Directory,
