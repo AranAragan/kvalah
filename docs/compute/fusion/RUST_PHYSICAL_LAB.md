@@ -114,8 +114,11 @@ and a Rust check of the package before and after native extraction. It checks
 case-folded member names, Unix modes and symlinks, Mach-O architecture and
 signature metadata, bundle identities and versions, and file CRCs. The macOS job retains the full package verification report with its provenance evidence.
 It still runs the OS signature, DMG, extracted launch and updater checks.
-The historical Python ZIP inspector remains available for offline comparison
-and the existing release route outside this CI policy.
+The packaging driver uses the Rust verifier for ZIP structure, Developer ID
+metadata, production entitlements and the derived JSON report. Apple platform
+tools still perform codesign, notarization, image and launch checks. Supply a
+prebuilt checker in the lab to keep compilation outside the packaging window.
+The historical Python ZIP inspector remains available for offline comparison.
 
 ~~~text
 cargo +1.89.0 run --quiet --locked --release --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive -- <zip> <version> <arm64|x64>

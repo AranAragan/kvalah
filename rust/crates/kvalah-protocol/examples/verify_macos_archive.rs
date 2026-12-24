@@ -13,6 +13,8 @@ use zip::ZipArchive;
 
 #[path = "verify_macos_archive/macho.rs"]
 mod macho;
+#[path = "verify_macos_archive/package_policy.rs"]
+mod package_policy;
 #[cfg(test)]
 #[path = "verify_macos_archive/tests.rs"]
 mod tests;
@@ -488,6 +490,9 @@ fn inspect<'a>(
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if package_policy::handle(&args)? {
+        return Ok(());
+    }
     let (file, version, architecture, extracted) = match args.as_slice() {
         [file, version, architecture] => (file, version, architecture, None),
         [file, version, architecture, option, extracted] if option == "--extracted" => {
