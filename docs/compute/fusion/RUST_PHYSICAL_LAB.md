@@ -368,6 +368,9 @@ kvalah-desktop --memory-evidence-inspect <evidence> <anchors.json> <authority> [
 kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [verifier-pin]
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
 kvalah-desktop --memory-stage-build-input <checkout> <evidence> <independent-anchors.json>
+kvalah-desktop --memory-traffic-source-pins <native-capture>
+kvalah-desktop --memory-stage-qualification-traffic <native-capture> --derive-witnesses <independent-anchors.json> <traffic-source-pins.json> <authority>
+kvalah-desktop --memory-stage-qualification-traffic <native-capture> <evidence> <independent-anchors.json> <traffic-source-pins.json> <authority>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
 kvalah-desktop --memory-review-stop-readmission <stopped-capture> <stopped-anchors.json> <next-capture> <next-anchors.json> <stop-ack-dir> <stop-ack-anchors.json>
@@ -540,6 +543,24 @@ The replay checks that a cache reference cites the original G in that session
 and reports read counts, repeated payload and applied positions per provider.
 Keep quota settlement and provider-side wire measurements alongside this
 review for the final traffic criterion.
+For the three-question qualification use the native capture. The traffic
+source pins name `launch_sha256`, `compute_release_sha256`, `idle_sha256`,
+the `owner` terminal and quiescence digests and the MSI `quota` reservation
+and per-role settlement digests.
+`--memory-traffic-source-pins` prints the observed hashes for independent
+comparison. The
+child records `traffic-compute-release.json` after the CUDA Job drains and
+its compute permit settles and releases. The parent records `traffic-idle.json`
+after its own Job drains, while the authority confirms the same released
+generation has no owner, pending budget or recovery fence.
+The staging command replays the original quota writes and the three signed
+provider journals. It binds receiver drain, completed CUDA page use, terminal
+and release to one QPC clock. Receiver drain bounds completion of authenticated
+G/X. The signed CUDA row bounds completed use of its sealed page.
+`--derive-witnesses` reports the two derived digests for comparison by the
+independent reviewer. Staging requires the matching independent digests and
+verifies the closed scores and page bodies before it publishes `traffic.json`
+with the original journals and objects. Keep the native capture for replay.
 The paired review lists all 16 planned arms and every supplied attempt.
 Repeated measurements remain visible as attempts. Each planned arm can count
 at most once, and a repeated arm leaves its pair without credit. An arm

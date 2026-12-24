@@ -10,6 +10,7 @@ pub(crate) mod local_mac;
 pub(crate) mod outcome;
 pub(crate) mod phone_launch;
 pub(crate) mod pilot_inputs;
+pub(crate) mod qualification_traffic;
 pub(crate) mod readmission;
 pub(crate) mod stop_probe;
 use kvalah_memory_lab::{

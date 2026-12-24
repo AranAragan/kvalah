@@ -190,6 +190,14 @@ async fn main() -> io::Result<()> {
         return memory_evidence::build::stage(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-qualification-traffic" {
+        return memory_evidence::qualification_traffic::stage_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-traffic-source-pins" {
+        return memory_evidence::qualification_traffic::source_pins_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-pilot-inputs" {
         return memory_evidence::pilot_inputs::cli(args);
     }

@@ -141,6 +141,32 @@ pub(in super::super) fn directory_name(generation: &str) -> String {
     format!("mt013-capture-{generation}")
 }
 
+pub(in super::super) fn record_compute_release(
+    profile: &Directory,
+    generation: &str,
+    authority_generation: u64,
+) -> io::Result<()> {
+    let at = kvalah_platform::appcontainer::monotonic_ns()?;
+    let capture = profile
+        .child(&directory_name(generation), false)
+        .map_err(io::Error::other)?;
+    let launch = capture
+        .read("LAUNCH-REQUEST.json", 8192)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("compute release launch request is missing"))?;
+    let bytes = serde_json::to_vec(&json!({
+        "schema":1,"generation":generation,"request_sha256":sha256(&launch).to_string(),
+        "root_pid":std::process::id(),"owner_generation":authority_generation,
+        "qpc_ns":at.to_string(),
+    }))?;
+    capture
+        .create(
+            crate::memory_evidence::qualification_traffic::COMPUTE_RELEASE,
+            &bytes,
+        )
+        .map_err(io::Error::other)
+}
+
 pub(in super::super) struct CampaignCapture {
     dir: Directory,
     frames: File,
@@ -276,7 +302,25 @@ impl CampaignCapture {
         }))?).map_err(io::Error::other)
     }
 
-    pub(in super::super) fn record_supervisor(self, outcome: &io::Result<bool>) -> io::Result<()> {
+    pub(in super::super) fn record_traffic_idle(&self, authority: &Directory) -> io::Result<()> {
+        crate::ownership::memory_idle_observation(authority, |owner_generation| {
+            let at = kvalah_platform::appcontainer::monotonic_ns()?;
+            let bytes = serde_json::to_vec(&json!({
+                "schema":1,"generation":self.generation,"request_sha256":self.request_sha256,
+                "supervisor_pid":std::process::id(),"owner_generation":owner_generation,
+                "qpc_ns":at.to_string(),
+            }))?;
+            self.dir
+                .create(
+                    crate::memory_evidence::qualification_traffic::IDLE_MEMBER,
+                    &bytes,
+                )
+                .map_err(io::Error::other)
+        })?
+        .ok_or_else(|| io::Error::other("traffic completion has no idle authority observation"))
+    }
+
+    pub(in super::super) fn record_supervisor(&self, outcome: &io::Result<bool>) -> io::Result<()> {
         let observation = match outcome {
             Ok(success) => {
                 self.frames.sync_all()?;

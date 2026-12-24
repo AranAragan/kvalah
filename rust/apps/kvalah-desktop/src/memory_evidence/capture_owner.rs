@@ -4,7 +4,7 @@ use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
 use std::io;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Anchors {
     pub(super) terminal_sha256: String,

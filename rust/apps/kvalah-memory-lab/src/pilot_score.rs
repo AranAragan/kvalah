@@ -112,7 +112,8 @@ fn verified(raw: &[u8], pin: &str) -> io::Result<Value> {
     parse_unique_json(raw)
 }
 
-pub(crate) fn parse_unique_json(raw: &[u8]) -> io::Result<Value> {
+/// Parse evidence without accepting ambiguous duplicate object members.
+pub fn parse_unique_json(raw: &[u8]) -> io::Result<Value> {
     let StrictValue(value) = serde_json::from_slice(raw)?;
     Ok(value)
 }

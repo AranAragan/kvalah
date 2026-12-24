@@ -1058,7 +1058,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 }
             },
         );
-        if let Some(capture) = capture {
+        if let Some(capture) = &capture {
             capture.record_owner_stages(milestones);
             let observed = capture.record_supervisor(&supervised);
             if supervised.is_ok() {
@@ -1073,6 +1073,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let current = lab::check(path, &pinning, &scope, false)?;
             check(current.generation == session.generation && current.receipt == session.receipt)?;
             let scoring_session = short::publish(&root, &d, &binding, capture_protected)?;
+            if plan.packet.mode == SHORT_CACHE
+                && let Some(capture) = &capture
+                && let Err(error) = capture.record_traffic_idle(&root)
+            {
+                eprintln!(
+                    "accepted CUDA receipt is durable, idle authority capture failed: {error}"
+                );
+            }
             if let Some(observer) = ui_observer {
                 observer.finish(&scoring_session)?;
             }
@@ -1500,9 +1508,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     drop(dispatch);
     // No child or dispatch marker can exist until these observed waits finish.
     // A cancelled wait therefore has a positive proof of local quiescence.
+    let mut qualification_owner = None;
     let prepare = (|| {
         if plan.packet.mode.starts_with("score-") {
             let (authority, generation) = permit.memory_score_authority()?;
+            if capture_protected && plan.packet.mode == SHORT_CACHE {
+                qualification_owner = Some(generation);
+            }
             let debt = duty::Duty::take(authority, generation)?;
             if debt.remaining() != 0 {
                 // Another job may have entered between our last idle sample
@@ -1623,6 +1635,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .settle_local_elapsed(preparation::moment(monitor.started));
     preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
     permit.quiesced()?;
+    if let Some(owner_generation) = qualification_owner
+        && let Err(error) = short::capture::record_compute_release(
+            &d,
+            &session.generation.to_string(),
+            owner_generation,
+        )
+    {
+        eprintln!("qualification compute release capture failed: {error}");
+    }
     check(exit.success())?;
     let _commit = transition_lock(&d)?;
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;

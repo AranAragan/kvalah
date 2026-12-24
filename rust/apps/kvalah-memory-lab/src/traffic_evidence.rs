@@ -106,6 +106,10 @@ impl Transcript {
         &self.binding
     }
 
+    pub fn read_ids(&self) -> impl Iterator<Item = &str> {
+        self.reads.iter().map(String::as_str)
+    }
+
     pub(crate) fn binds_receiver(&self, pin: &str, binding: &str, reads: &[String]) -> bool {
         self.pin == pin && self.binding == binding && self.reads == reads
     }
@@ -238,7 +242,7 @@ pub fn verify_transcript(
     })
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeAnchor {
     pub generation: String,
@@ -315,7 +319,7 @@ fn verify_pages(
     transcripts: &BTreeMap<Role, Transcript>,
     rows: &[Value],
     mode: Selection,
-) -> io::Result<()> {
+) -> io::Result<BTreeMap<Role, usize>> {
     let pages = proof["pages"]
         .as_array()
         .ok_or_else(|| invalid("missing sealed pages"))?;
@@ -332,6 +336,7 @@ fn verify_pages(
         .collect();
     let mut runs = BTreeMap::new();
     let mut cache_references = BTreeMap::<Role, usize>::new();
+    let mut applied = BTreeMap::<Role, usize>::new();
     let mut last_kernel_end = 0_u64;
     for (ordinal, ((page, encoded), row)) in pages.iter().zip(bodies).zip(rows).enumerate() {
         let body = check_pinned(encoded, 192 * LEN, text(page, "row_digest")?)?;
@@ -355,6 +360,7 @@ fn verify_pages(
                 "fragment bytes differ from the consumed position",
             )?;
             let role = peer_role(&entry["role"])?;
+            *applied.entry(role).or_default() += 1;
             if role == Role::Msi {
                 ensure(
                     read["local_verified"] == true,
@@ -434,7 +440,7 @@ fn verify_pages(
             "cache qualification disagrees with the registered per-provider read and reuse counts",
         )?;
     }
-    Ok(())
+    Ok(applied)
 }
 
 #[derive(Serialize)]
@@ -442,6 +448,215 @@ pub struct Direction {
     pub reads: usize,
     pub tls_rx: u64,
     pub tls_tx: u64,
+}
+
+/// Original members of the registered three-question traffic qualification.
+pub struct QualificationSources<'a> {
+    pub accepted: &'a [u8],
+    pub broker_leaf: &'a [u8],
+    pub page_seal: &'a [u8],
+    pub pages: [&'a [u8]; 3],
+    pub settled: &'a [u8],
+    pub timeline: &'a [u8],
+}
+
+/// All events are on the MSI QPC clock. Receiver drain bounds receipt of
+/// authenticated G/X. The signed CUDA row bounds completed use of its page.
+pub struct QualificationClock {
+    pub receiver_drain_and_settlement: BTreeMap<Role, (u64, u64)>,
+    pub terminal_ns: u64,
+    pub release_ns: u64,
+    pub idle_observed_ns: u64,
+}
+
+pub fn qualification_timeline(
+    accepted: &[u8],
+    broker_leaf: &[u8],
+    page_seal: &[u8],
+    anchor: &ProbeAnchor,
+    transcripts: &BTreeMap<Role, Transcript>,
+    clock: &QualificationClock,
+) -> io::Result<Value> {
+    const CLOCK: &str = "windows-qpc";
+    let ms = |ns: u64| ns / 1_000_000;
+    ensure(
+        hex(&hash(accepted)) == anchor.accepted_sha256
+            && hex(&hash(broker_leaf)) == anchor.broker_pin
+            && transcripts.keys().copied().eq(PEERS)
+            && clock
+                .receiver_drain_and_settlement
+                .keys()
+                .copied()
+                .eq(PEERS)
+            && clock.terminal_ns <= clock.release_ns
+            && clock.release_ns <= clock.idle_observed_ns,
+        "qualification receipt, role coverage or owner chronology differs",
+    )?;
+    let record = crate::pilot_score::parse_unique_json(accepted)?;
+    let proof = verify_page_proof(broker_leaf, page_seal)?;
+    ensure(
+        hex(&hash(page_seal)) == id(&record["page_seal"])?
+            && record["binding"]["generation"] == anchor.generation
+            && record["binding"]["route"] == anchor.route
+            && proof["generation"] == anchor.generation
+            && proof["route"] == anchor.route,
+        "qualification pages or receipt belong to a different launch",
+    )?;
+    let scored: ScoredRows = serde_json::from_value(record["scored"].clone())?;
+    scored.verify_frames()?;
+    let spans = scored.kernel_intervals_ns()?;
+    let pages = proof["pages"]
+        .as_array()
+        .ok_or_else(|| invalid("missing qualification page seal"))?;
+    ensure(
+        scored.session == anchor.session
+            && scored.frames[0]["key"] == anchor.frame_key
+            && pages.len() == 3
+            && spans.len() == pages.len()
+            && spans[2].1 < clock.terminal_ns,
+        "signed CUDA rows do not belong to the qualification chronology",
+    )?;
+    let first_page_read = text(&scored.rows[0]["fragment_read"], "started_ns")?
+        .parse::<u64>()
+        .map_err(io::Error::other)?;
+    let mut previous_settlement = 0;
+    let witnesses = PEERS
+        .into_iter()
+        .map(|role| {
+            let (drained, settled) = clock.receiver_drain_and_settlement[&role];
+            ensure(
+                previous_settlement < drained && drained <= settled && settled <= first_page_read,
+                "provider drain or settlement falls outside the transfer interval",
+            )?;
+            previous_settlement = settled;
+            let transcript = &transcripts[&role];
+            let (page, position, sequence) = pages
+                .iter()
+                .enumerate()
+                .find_map(|(page, seal)| {
+                    seal["positions"].as_array()?.iter().enumerate().find_map(
+                        |(position, entry)| {
+                            let read = &entry["read"];
+                            let sequence = index(&read["sequence"])?;
+                            (entry["role"] == role.name()
+                                && read["generation"] == anchor.generation
+                                && read["cache_hit"] != true
+                                && read["binding"] == transcript.binding
+                                && transcript.reads.get(sequence).map(String::as_str)
+                                    == entry["object"].as_str())
+                            .then_some((page, position, sequence))
+                        },
+                    )
+                })
+                .ok_or_else(|| invalid("provider has no signed read applied to a CUDA page"))?;
+            let used = spans[page].1;
+            Ok(serde_json::json!({
+                "role":role,"page":page,"position":position,"sequence":sequence,
+                "binding":transcript.binding,
+                "drained_ns":drained.to_string(),"settled_ns":settled.to_string(),
+                "used_ns":used.to_string(),
+                "received_at_ms":ms(drained),"use_at_ms":ms(used),
+                "terminal_ms":ms(clock.terminal_ns),"release_ms":ms(clock.release_ns),
+            }))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "schema":1,"clock":CLOCK,"generation":anchor.generation,"route":anchor.route,
+        "terminal_ns":clock.terminal_ns.to_string(),"release_ns":clock.release_ns.to_string(),
+        "idle_observed_ns":clock.idle_observed_ns.to_string(),"roles":witnesses,
+    }))
+}
+
+/// Derive the admitted summary from pinned original timeline, page and receipt
+/// bytes. Accept the result through the same verifier used by campaign intake.
+pub fn stage_qualification(
+    files: QualificationSources<'_>,
+    anchors: &crate::campaign_evidence::Anchors,
+    transcripts: &BTreeMap<Role, Transcript>,
+    reference: &Value,
+) -> io::Result<Value> {
+    let anchor = anchors
+        .traffic_probe
+        .as_ref()
+        .ok_or_else(|| invalid("independent traffic anchors missing"))?;
+    ensure(
+        files.accepted.len() <= 32768
+            && files.settled.len() <= 65536
+            && files.pages.iter().all(|page| page.len() <= 192 * LEN)
+            && files.broker_leaf.len() <= 2048
+            && files.page_seal.len() <= 128 * 1024
+            && files.timeline.len() <= 8192
+            && hex(&hash(files.broker_leaf)) == anchor.broker_pin
+            && hex(&hash(files.timeline)) == anchor.timeline_sha256,
+        "original broker identity or timeline differs from its independent anchor",
+    )?;
+    let proof = verify_page_proof(files.broker_leaf, files.page_seal)?;
+    let pages = proof["pages"]
+        .as_array()
+        .ok_or_else(|| invalid("original traffic pages missing"))?;
+    let timeline = crate::pilot_score::parse_unique_json(files.timeline)?;
+    let witnesses = timeline["roles"]
+        .as_array()
+        .ok_or_else(|| invalid("original traffic witnesses missing"))?;
+    ensure(
+        pages.len() == 3 && witnesses.len() == PEERS.len(),
+        "expected three qualification pages and providers",
+    )?;
+    let mut applied = BTreeMap::<Role, usize>::new();
+    for page in pages {
+        let positions = page["positions"]
+            .as_array()
+            .ok_or_else(|| invalid("original traffic page positions missing"))?;
+        for position in positions {
+            *applied.entry(peer_role(&position["role"])?).or_default() += 1;
+        }
+    }
+    let probes = PEERS
+        .into_iter()
+        .map(|role| {
+            let pin = anchors
+                .partner_pins
+                .get(role.name())
+                .ok_or_else(|| invalid("independent provider pin missing"))?;
+            let mut matching = witnesses.iter().filter(|row| row["role"] == role.name());
+            let witness = matching
+                .next()
+                .filter(|_| matching.next().is_none())
+                .ok_or_else(|| invalid("original traffic provider witness missing or repeated"))?;
+            let page =
+                index(&witness["page"]).ok_or_else(|| invalid("original used page missing"))?;
+            let offset = index(&witness["position"])
+                .ok_or_else(|| invalid("original used fragment position missing"))?;
+            let selected = &proof["pages"][page]["positions"][offset];
+            let object = id(&selected["object"])?;
+            let positions = applied
+                .get(&role)
+                .ok_or_else(|| invalid("signed provider did not supply a consumed position"))?;
+            Ok(serde_json::json!({
+                "role":role,"pin":pin,"page":page,"position":offset,
+                "verified_uses":positions,"verified_fragment":object,"use_digest":object,
+                "received_at_ms":witness["received_at_ms"],"use_at_ms":witness["use_at_ms"],
+                "terminal_ms":witness["terminal_ms"],"release_ms":witness["release_ms"],
+            }))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let document = serde_json::json!({
+        "scope":anchors.scope,"rows_scored":pages.len(),"shared_probe":probes,
+        "application":{
+            "accepted":STANDARD.encode(files.accepted),"broker_leaf":STANDARD.encode(files.broker_leaf),
+            "page_seal":STANDARD.encode(files.page_seal),"pages":files.pages.map(|page| STANDARD.encode(page)),
+            "settled":STANDARD.encode(files.settled),"timeline":STANDARD.encode(files.timeline),
+        }
+    });
+    verify_application(
+        &document,
+        &anchors.scope.desktop,
+        &anchors.partner_pins,
+        anchor,
+        transcripts,
+        reference,
+    )?;
+    Ok(document)
 }
 
 /// Reconstructs the bound traffic proof without contacting a device.
@@ -475,11 +690,8 @@ pub fn verify_application(
         )?;
     }
     let app = &document["application"];
-    let accepted: Value = serde_json::from_slice(&check_pinned(
-        &app["accepted"],
-        32768,
-        &anchor.accepted_sha256,
-    )?)?;
+    let accepted_raw = check_pinned(&app["accepted"], 32768, &anchor.accepted_sha256)?;
+    let accepted: Value = serde_json::from_slice(&accepted_raw)?;
     let binding = &accepted["binding"];
     ensure(
         binding["generation"] == anchor.generation
@@ -534,7 +746,7 @@ pub fn verify_application(
             "CUDA result differs from the independent frozen scores",
         )?;
     }
-    verify_pages(app, &proof, anchor, transcripts, &scored.rows, mode)?;
+    let applied = verify_pages(app, &proof, anchor, transcripts, &scored.rows, mode)?;
     let settled: Value = serde_json::from_slice(&check_pinned(
         &app["settled"],
         65536,
@@ -581,6 +793,42 @@ pub fn verify_application(
             && probes.len() == PEERS.len(),
         "traffic timeline scope differs",
     )?;
+    let native_clock = if timeline.get("clock").is_some() {
+        let tick = |record: &Value, key| -> io::Result<u64> {
+            let raw = text(record, key)?;
+            raw.parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0 && value.to_string() == raw)
+                .ok_or_else(|| invalid("invalid native traffic QPC timestamp"))
+        };
+        let mut times = BTreeMap::new();
+        for witness in witnesses {
+            ensure(
+                times
+                    .insert(
+                        peer_role(&witness["role"])?,
+                        (tick(witness, "drained_ns")?, tick(witness, "settled_ns")?),
+                    )
+                    .is_none(),
+                "repeated native traffic timestamp",
+            )?;
+        }
+        let clock = QualificationClock {
+            receiver_drain_and_settlement: times,
+            terminal_ns: tick(&timeline, "terminal_ns")?,
+            release_ns: tick(&timeline, "release_ns")?,
+            idle_observed_ns: tick(&timeline, "idle_observed_ns")?,
+        };
+        let canonical =
+            qualification_timeline(&accepted_raw, &leaf, &raw, anchor, transcripts, &clock)?;
+        ensure(
+            timeline["schema"] == 1 && timeline["clock"] == canonical["clock"],
+            "native traffic timeline clock differs",
+        )?;
+        Some(clock)
+    } else {
+        None
+    };
     for role in PEERS {
         let mut advertised = probes.iter().filter(|item| item["role"] == role.name());
         let probe = advertised
@@ -612,6 +860,21 @@ pub fn verify_application(
                     .all(|fields| count(&witness[fields[0]]) <= count(&witness[fields[1]])),
             "claimed CUDA use differs from the witness or its signed G",
         )?;
+        if let Some(clock) = &native_clock {
+            let (drained, _) = clock.receiver_drain_and_settlement[&role];
+            let used_raw = text(&scored.rows[page], "kernel_finished_ns")?;
+            let used = used_raw.parse::<u64>().map_err(io::Error::other)?;
+            ensure(
+                witness["used_ns"] == used_raw
+                    && index(&probe["verified_uses"]) == applied.get(&role).copied()
+                    && probe["verified_fragment"] == position["object"]
+                    && count(&witness["received_at_ms"]) == Some(drained / 1_000_000)
+                    && count(&witness["use_at_ms"]) == Some(used / 1_000_000)
+                    && count(&witness["terminal_ms"]) == Some(clock.terminal_ns / 1_000_000)
+                    && count(&witness["release_ms"]) == Some(clock.release_ns / 1_000_000),
+                "native traffic timeline differs from the signed CUDA use or release",
+            )?;
+        }
     }
     Ok(directions)
 }
@@ -862,7 +1125,7 @@ mod tests {
             .iter_mut()
             .enumerate()
         {
-            let at = 10 + 10 * index;
+            let at = 10_000_000 + 10_000_000 * index;
             row["fragment_read"] = json!({
                 "position": 0, "offset": 0, "bytes": LEN,
                 "sha256": proof["pages"][index]["positions"][0]["object"],
@@ -882,6 +1145,121 @@ mod tests {
             &reference,
         )?;
         assert_eq!(PEERS.map(|role| directions[&role].reads), [13, 15, 12]);
+
+        let mut stage_anchors = crate::campaign_evidence::Anchors {
+            scope: crate::campaign_evidence::Scope {
+                commit: "1".repeat(40),
+                tree: "2".repeat(40),
+                desktop: desktop.clone(),
+                helper: "3".repeat(64),
+                protocol: crate::campaign_readiness::PROTOCOL_DOCUMENT.into(),
+            },
+            apk: "4".repeat(64),
+            android_native: "5".repeat(64),
+            cargo_lock: "6".repeat(64),
+            peer_binaries: pins
+                .keys()
+                .map(|role| (role.clone(), "7".repeat(64)))
+                .collect(),
+            partner_pins: pins.clone(),
+            traffic_probe: Some(anchor.clone()),
+            isolation_probe: None,
+            ui_work: None,
+            stop_acknowledgements: None,
+            compatibility_fragment_sha256: None,
+        };
+        let app = &document["application"];
+        let accepted_raw = bytes(&app["accepted"], 32768)?;
+        let first = bytes(&app["pages"][0], 192 * LEN)?;
+        let second = bytes(&app["pages"][1], 192 * LEN)?;
+        let third = bytes(&app["pages"][2], 192 * LEN)?;
+        let leaf = bytes(&app["broker_leaf"], 2048)?;
+        let seal = bytes(&app["page_seal"], 128 * 1024)?;
+        let settlement = bytes(&app["settled"], 65536)?;
+        let timeline = bytes(&app["timeline"], 8192)?;
+        let stage = |candidate_timeline: &[u8]| {
+            stage_qualification(
+                QualificationSources {
+                    accepted: &accepted_raw,
+                    broker_leaf: &leaf,
+                    page_seal: &seal,
+                    pages: [&first, &second, &third],
+                    settled: &settlement,
+                    timeline: candidate_timeline,
+                },
+                &stage_anchors,
+                &transcripts,
+                &reference,
+            )
+        };
+        let staged = stage(&timeline)?;
+        assert!(stage(b"{}").is_err());
+        for (index, witness) in witnesses.iter().enumerate() {
+            assert_eq!(
+                staged["shared_probe"][index]["use_digest"],
+                witness["use_digest"]
+            );
+        }
+        let check = crate::campaign_evidence::inspect(
+            &stage_anchors,
+            &BTreeMap::from([("traffic".into(), serde_json::to_vec(&staged)?)]),
+        );
+        assert_eq!(check.verified_summaries, 1);
+
+        let mut clock = QualificationClock {
+            receiver_drain_and_settlement: BTreeMap::from([
+                (Role::Rog, (1_000_000, 2_000_000)),
+                (Role::Mac, (3_000_000, 4_000_000)),
+                (Role::S21, (5_000_000, 6_000_000)),
+            ]),
+            terminal_ns: 40_000_000,
+            release_ns: 50_000_000,
+            idle_observed_ns: 52_000_000,
+        };
+        let mut native_timeline =
+            qualification_timeline(&accepted_raw, &leaf, &seal, &anchor, &transcripts, &clock)?;
+        for (ordinal, witness) in witnesses.iter().enumerate() {
+            let page = index(&witness["page"]).ok_or_else(|| invalid("missing fixture page"))?;
+            let row = &native_timeline["roles"][ordinal];
+            let mut selected = row.clone();
+            selected["page"] = witness["page"].clone();
+            selected["position"] = witness["position"].clone();
+            selected["sequence"] = witness["sequence"].clone();
+            selected["used_ns"] = accepted["scored"]["rows"][page]["kernel_finished_ns"].clone();
+            selected["use_at_ms"] = json!(10 + 10 * page);
+            native_timeline["roles"][ordinal] = selected;
+        }
+        let mut stage_native = |timeline: &Value| {
+            let timeline = serde_json::to_vec(timeline)?;
+            stage_anchors
+                .traffic_probe
+                .as_mut()
+                .unwrap()
+                .timeline_sha256 = hex(&hash(&timeline));
+            stage_qualification(
+                QualificationSources {
+                    accepted: &accepted_raw,
+                    broker_leaf: &leaf,
+                    page_seal: &seal,
+                    pages: [&first, &second, &third],
+                    settled: &settlement,
+                    timeline: &timeline,
+                },
+                &stage_anchors,
+                &transcripts,
+                &reference,
+            )
+        };
+        stage_native(&native_timeline)?;
+        native_timeline["roles"][1]["used_ns"] = json!("99");
+        assert!(stage_native(&native_timeline).is_err());
+        clock
+            .receiver_drain_and_settlement
+            .insert(Role::S21, (8_000_000, 11_000_000));
+        assert!(
+            qualification_timeline(&accepted_raw, &leaf, &seal, &anchor, &transcripts, &clock)
+                .is_err()
+        );
 
         let mut changed = document.clone();
         changed["shared_probe"][0]["use_digest"] = json!("0".repeat(64));

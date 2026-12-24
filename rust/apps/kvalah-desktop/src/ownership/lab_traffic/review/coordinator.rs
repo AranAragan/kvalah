@@ -17,7 +17,7 @@ pub(crate) struct Pins {
     settlement_sha256: BTreeMap<Role, String>,
 }
 
-pub(super) fn collect_pins(directory: &Directory) -> io::Result<Pins> {
+pub(crate) fn collect_pins(directory: &Directory) -> io::Result<Pins> {
     let pin = |name: &str| {
         Ok::<_, io::Error>(sha256(&member(directory, name, RECORD_LIMIT)?).to_string())
     };
@@ -73,13 +73,27 @@ struct Timing {
 #[derive(Serialize)]
 pub(crate) struct CoordinatorCharge {
     local_day: u32,
-    reserved_bytes: u64,
-    charged_bytes: u64,
+    pub(crate) reserved_bytes: u64,
+    pub(crate) charged_bytes: u64,
     returned_bytes: u64,
     receiver_tls_rx: u64,
     receiver_tls_tx: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     timing: Option<Timing>,
+}
+
+impl CoordinatorCharge {
+    pub(crate) fn drained_and_settled(&self) -> io::Result<(u64, u64)> {
+        let timing = self
+            .timing
+            .as_ref()
+            .ok_or_else(|| invalid("native coordinator timing is missing"))?;
+        let drained = timing
+            .receiver_drained_observed_qpc_ns
+            .as_deref()
+            .ok_or_else(|| invalid("provider receiver drain was not observed"))?;
+        Ok((qpc(drained)?, qpc(&timing.settled_observed_qpc_ns)?))
+    }
 }
 
 fn pinned<T: serde::de::DeserializeOwned>(dir: &Directory, name: &str, pin: &str) -> io::Result<T> {
