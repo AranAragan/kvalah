@@ -374,7 +374,7 @@ kvalah-desktop --memory-stage-qualification-traffic <native-capture> <evidence> 
 kvalah-desktop --memory-stage-quality-input <native-[0]-capture> <catalog> <evidence> <independent-anchors.json> <closed-reference-dir>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
-kvalah-desktop --memory-review-stop-readmission <stopped-capture> <stopped-anchors.json> <next-capture> <next-anchors.json> <stop-ack-dir> <stop-ack-anchors.json>
+kvalah-desktop --memory-review-stop-readmission <stopped-capture> <stopped-anchors.json> <next-capture> <next-anchors.json> <stop-ack-dir> <stop-ack-anchors.json> [new-READMISSION-SOURCES.json]
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
 kvalah-desktop --memory-stage-isolation-input <evidence> <anchors.json> <closed-reference-dir>
 kvalah-desktop --memory-hosted-ci-roster
@@ -595,6 +595,15 @@ For either network response phase, the readmission check also requires the
 observed receiver interruption, the previous transfer release and the outer
 Job drain before the next owner's reservation. These are separate observations
 on the MSI clock.
+Before ownership, the waiter records the unchanged idle fence and the
+supervisor confirms the failed root has drained. The next reservation
+must follow that drain and advance the fence generation.
+For each registered phase, write `READMISSION-SOURCES.json` into
+`stop-captures/<stopped-generation>` using the optional readmission command
+output. Keep the successor under its own generation in `stop-captures`.
+The independent Stop anchor records the manifest digest as
+`readmission_sha256`. Intake recomputes the attempt's `readmission` report
+from both original captures and the first persisted Stop ACK.
 Phase-specific evidence and remote cleanup have separate contracts.
 
 Native capture review recognizes the registered 32-question UI qualification

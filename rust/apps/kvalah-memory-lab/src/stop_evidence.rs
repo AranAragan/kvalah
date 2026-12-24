@@ -20,6 +20,8 @@ pub struct AckAnchor {
     pub cuda: Option<CudaPhaseAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_wait: Option<OwnerWaitAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readmission_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -496,6 +498,7 @@ mod tests {
                 receiver: None,
                 cuda: None,
                 owner_wait: None,
+                readmission_sha256: None,
             });
             receipts.insert(format!("mt01-stop-ack-{generation}.json"), bytes);
             attempts

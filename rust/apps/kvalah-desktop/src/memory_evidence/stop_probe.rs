@@ -97,9 +97,11 @@ pub(crate) fn primary_acknowledgements(
             .as_array()
             .and_then(|rows| rows.iter().find(|attempt| attempt["phase"] == phase))
             .ok_or_else(|| invalid(format!("missing Stop row for {phase}")))?;
-        let capture = evidence
+        let captures = evidence
             .child("stop-captures", false)
-            .and_then(|captures| captures.child(&ack.generation, false))
+            .map_err(|error| invalid(format!("missing native Stop captures: {error}")))?;
+        let capture = captures
+            .child(&ack.generation, false)
             .map_err(|error| invalid(format!("missing native capture for {phase}: {error}")))?;
         ensure_no_accepted_receipt(&capture)?;
         let triggered = if phase == "before-owner" {
@@ -123,6 +125,7 @@ pub(crate) fn primary_acknowledgements(
                 "Stop trigger time disagrees with the original observation for {phase}"
             )));
         }
+        super::readmission::primary(&captures, &capture, anchor, ack, attempt)?;
     }
     Ok(())
 }
@@ -196,7 +199,10 @@ fn short_phase_capture(
     Ok(captured)
 }
 
-fn checked_diagnostics(directory: &Directory, captured: &CaptureInspection) -> io::Result<Vec<u8>> {
+pub(super) fn checked_diagnostics(
+    directory: &Directory,
+    captured: &CaptureInspection,
+) -> io::Result<Vec<u8>> {
     let diagnostic = directory
         .read("NATIVE-DIAGNOSTICS.log", DOCUMENT_LIMIT)
         .map_err(io::Error::other)?
@@ -223,34 +229,70 @@ fn owner_wait_phase(
         supervisor_sha256: Some(expected.supervisor_sha256.clone()),
         accepted_sha256: None,
         phone_launch: None,
-        owner_stages: Some(capture_owner::Anchors {
-            terminal_sha256: expected.terminal_sha256.clone(),
-            quiescent_sha256: Some(expected.quiescent_sha256.clone()),
-            settled_sha256: None,
-            release_sha256: None,
-        }),
+        owner_stages: None,
         transfer_admission_sha256: None,
         transfer_release_sha256: None,
     };
     let captured = short_phase_capture(directory, scope, anchor, ack, &pins)?;
+    Ok(observed_owner_wait(directory, &captured, anchor, ack)?.phase_ms)
+}
+
+pub(super) struct BeforeOwnerWait {
+    phase_ms: u64,
+    pub(super) idle_fence: u64,
+    pub(super) terminal: u64,
+    pub(super) drained: u64,
+}
+
+pub(super) fn observed_owner_wait(
+    directory: &Directory,
+    captured: &CaptureInspection,
+    anchor: &stop_evidence::AckAnchor,
+    ack: &stop_evidence::ReviewedAck,
+) -> io::Result<BeforeOwnerWait> {
+    let expected = anchor
+        .owner_wait
+        .as_ref()
+        .ok_or_else(|| invalid("independent before-owner wait anchors missing"))?;
     require(
-        captured.protected_work_started == Some(false)
-            && captured.protected_cuda_spawn_observed == Some(false),
+        captured.request_sha256 == expected.request_sha256
+            && captured.supervisor_sha256.as_deref() == Some(&expected.supervisor_sha256)
+            && captured.generation == ack.generation
+            && captured.protected_work_started == Some(false)
+            && captured.protected_cuda_spawn_observed == Some(false)
+            && captured.local_job_empty == Some(true)
+            && captured.supervisor_success == Some(false)
+            && captured.transfer_admission.is_none(),
         "before-owner Stop conflicts with observed product dispatch",
     )?;
-    let (terminal, _) = captured
-        .owner_observation
-        .as_ref()
-        .filter(|owner| owner.root_pid == expected.pid && !owner.exit_success)
-        .and_then(|owner| owner.terminal_and_drain())
+    let owner = capture_owner::review(
+        directory,
+        &ack.generation,
+        &expected.request_sha256,
+        &capture_owner::Anchors {
+            terminal_sha256: expected.terminal_sha256.clone(),
+            quiescent_sha256: Some(expected.quiescent_sha256.clone()),
+            settled_sha256: None,
+            release_sha256: None,
+        },
+    )?;
+    let (terminal, drained) = owner
+        .terminal_and_drain()
+        .filter(|_| owner.root_pid == expected.pid && !owner.exit_success)
         .ok_or_else(|| invalid("before-owner Stop lacks the matching failed process and drain"))?;
-    verify_owner_wait(
-        &checked_diagnostics(directory, &captured)?,
+    let (phase_ms, idle_fence) = verify_owner_wait(
+        &checked_diagnostics(directory, captured)?,
         anchor,
         ack,
         expected.pid,
         terminal,
-    )
+    )?;
+    Ok(BeforeOwnerWait {
+        phase_ms,
+        idle_fence,
+        terminal,
+        drained,
+    })
 }
 
 fn verify_owner_wait(
@@ -259,7 +301,7 @@ fn verify_owner_wait(
     ack: &stop_evidence::ReviewedAck,
     pid: u32,
     terminal_qpc: u64,
-) -> io::Result<u64> {
+) -> io::Result<(u64, u64)> {
     let mut markers = Vec::with_capacity(2);
     for line in diagnostics.split_inclusive(|&byte| byte == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
@@ -323,7 +365,10 @@ fn verify_owner_wait(
                 .is_some_and(|end_ms| ack.ingress_ms <= end_ms),
         "Stop was outside the actual pre-owner Governor wait or ownership changed",
     )?;
-    Ok(start_ms)
+    let idle_fence = entry["fence_generation"]
+        .as_u64()
+        .ok_or_else(|| invalid("before-owner wait lacks its original idle fence"))?;
+    Ok((start_ms, idle_fence))
 }
 
 fn wire_phase_ms(
@@ -727,6 +772,7 @@ mod tests {
             receiver: None,
             cuda: None,
             owner_wait: None,
+            readmission_sha256: None,
         };
         let ack = stop_evidence::ReviewedAck {
             phase: anchor.phase.clone(),
@@ -758,7 +804,7 @@ mod tests {
             let raw = format!("{entry}\n{end}\n");
             verify_owner_wait(raw.as_bytes(), &anchor, &ack, 7, terminal)
         };
-        assert_eq!(review(&entry, &end, 140)?, 50);
+        assert_eq!(review(&entry, &end, 140)?, (50, 11));
         assert!(review(&entry, &end, 129).is_err());
         for (field, value) in [
             ("fence_generation", json!(12)),
@@ -837,6 +883,7 @@ mod tests {
             receiver: None,
             cuda: None,
             owner_wait: None,
+            readmission_sha256: None,
         };
         let mut ack = stop_evidence::ReviewedAck {
             phase: anchor.phase.clone(),
