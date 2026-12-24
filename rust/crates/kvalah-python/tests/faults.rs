@@ -75,15 +75,10 @@ fn owned_process_grandchild_fixture() {
 #[test]
 fn abrupt_parent_is_reaped_by_windows_job() {
     if let Some(root) = std::env::var_os("KVALAH_RUST02_CRASH_FIXTURE") {
-        let started = Instant::now();
         let root = PathBuf::from(root);
         let mut config = Config::new(python(), root.clone());
         config.test_backend = true;
-        let owner = Supervisor::spawn(config).unwrap();
-        eprintln!(
-            "crash fixture sidecar launched after {:?}",
-            started.elapsed()
-        );
+        let owner = spawn_ready_fixture(config);
         let ready = owner.call("probe", json!({}), WAIT);
         if let Err(error) = ready {
             let cleanup = owner.shutdown(Duration::ZERO);
@@ -116,7 +111,7 @@ fn abrupt_parent_is_reaped_by_windows_job() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + FIXTURE_STARTUP + 2 * WAIT;
     let marker = root.join("ready");
     while !marker.is_file() && Instant::now() < deadline && parent.try_wait().unwrap().is_none() {
         thread::sleep(Duration::from_millis(10));
@@ -129,7 +124,8 @@ fn abrupt_parent_is_reaped_by_windows_job() {
     let outcome = parent.wait_with_output().unwrap();
     assert!(
         ready && early_exit.is_none(),
-        "Windows crash fixture readiness: ready={ready}; early_exit={early_exit:?}; stderr: {}; progress: {}",
+        "Windows crash fixture readiness: ready={ready}; module_entered={}; early_exit={early_exit:?}; stderr: {}; progress: {}",
+        root.join(FIXTURE_READY).is_dir(),
         String::from_utf8_lossy(&outcome.stderr),
         descendant_progress(&root)
     );
@@ -137,6 +133,9 @@ fn abrupt_parent_is_reaped_by_windows_job() {
 }
 
 const WAIT: Duration = Duration::from_secs(5);
+const FIXTURE_STARTUP: Duration = Duration::from_secs(10);
+const FIXTURE_READY: &str = "python-fixture-entered";
+
 fn python() -> PathBuf {
     if let Some(p) = std::env::var_os("KVALAH_RUST02_PYTHON") {
         return p.into();
@@ -171,11 +170,48 @@ fn fixture(script: &str) -> (tempfile::TempDir, Config) {
     let pkg = tmp.path().join("проверка").join("kvalah_compute");
     fs::create_dir_all(&pkg).unwrap();
     fs::write(pkg.join("__init__.py"), "").unwrap();
-    fs::write(pkg.join("sidecar.py"), script).unwrap();
+    fs::write(
+        pkg.join("sidecar.py"),
+        format!("import os as _fixture_os\n_fixture_os.mkdir({FIXTURE_READY:?})\n{script}"),
+    )
+    .unwrap();
     let mut config = Config::new(python(), pkg.parent().unwrap().into());
     config.test_backend = true;
     (tmp, config)
 }
+
+// Start the request clock only after the real interpreter enters the fixture.
+// This marker is local to the test and never enables or replaces a protocol reply.
+fn spawn_ready_fixture(config: Config) -> Supervisor {
+    let marker = config.python_root.join(FIXTURE_READY);
+    if marker.is_dir() {
+        fs::remove_dir(&marker).unwrap();
+    }
+    let started = Instant::now();
+    let sidecar = Supervisor::spawn(config).unwrap();
+    let spawned = started.elapsed();
+    let deadline = started + FIXTURE_STARTUP;
+    loop {
+        let elapsed = started.elapsed();
+        if marker.is_dir() && elapsed <= FIXTURE_STARTUP {
+            eprintln!(
+                "Python fixture PID {}: spawned {spawned:?}, entered module {elapsed:?}",
+                sidecar.pid()
+            );
+            return sidecar;
+        }
+        if Instant::now() >= deadline {
+            let cleanup = sidecar.shutdown(Duration::ZERO);
+            panic!(
+                "Python fixture module did not start: PID {}, spawned {spawned:?}, observed {elapsed:?}, cleanup: {cleanup:?}, stderr: {:?}",
+                sidecar.pid(),
+                sidecar.take_logs()
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(windows)]
 fn wait_file(path: &Path) -> bool {
     let start = Instant::now();
@@ -241,7 +277,7 @@ fn malformed_truncated_and_failed_output() {
         ("input();raise SystemExit(7)", "SIDECAR_EXIT"),
     ] {
         let (_tmp, cfg) = fixture(script);
-        let s = Supervisor::spawn(cfg).unwrap();
+        let s = spawn_ready_fixture(cfg);
         assert_eq!(s.call("probe", json!({}), WAIT).unwrap_err().code(), code);
         s.shutdown(Duration::ZERO).unwrap();
     }
@@ -276,7 +312,7 @@ for line in sys.stdin:
 "#,
     );
     for round in 0..8 {
-        let s = Supervisor::spawn(cfg.clone()).unwrap();
+        let s = spawn_ready_fixture(cfg.clone());
         s.call("probe", json!({"backend":"mock"}), WAIT).unwrap();
         for _ in 0..13 {
             assert_eq!(
@@ -399,7 +435,7 @@ for x in [{"type":"result","id":"unknown","data":99},{"type":"progress","id":a["
 input()
 "#,
     );
-    let cmd = Supervisor::spawn(cfg).unwrap();
+    let cmd = spawn_ready_fixture(cfg);
     let a = cmd.begin("probe", json!({})).unwrap();
     let b = cmd.begin("probe", json!({})).unwrap();
     assert_eq!(b.wait(WAIT).unwrap(), 2);
@@ -456,7 +492,7 @@ fn descendants_and_unrelated_processes() {
     let (_tmp, cfg) = descendant_fixture();
     let root = cfg.python_root.clone();
     let python = cfg.python.clone();
-    let s = Supervisor::spawn(cfg).unwrap();
+    let s = spawn_ready_fixture(cfg);
     let mut unrelated = Command::new(python)
         .args([
             "-I",
