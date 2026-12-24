@@ -162,6 +162,8 @@ runtime authentication separately from offline signature verification.
 cargo +1.89.0 run --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example review_registered_storage -- <worker.json> <coordinator.json> <build.json> <new-report.json>
 ~~~
 
+CI and Offload use the same `queued-rust-offload-routing` topology policy. It checks the actual policy selection, route capture and Rust verdict, the Storage tests, macOS self-update, and both fail-closed ARM64 MSRV commands. Older checkouts keep their own topology policies.
+
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON
 list of `{ "name": ..., "sha256": ... }` entries. The review checks the

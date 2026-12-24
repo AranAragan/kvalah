@@ -23,6 +23,7 @@ pub enum QueuePolicy {
     QueuedRustMacArchive,
     QueuedRustOffloadAccounting,
     QueuedRustNativeParity,
+    QueuedRustOffloadRouting,
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +454,16 @@ const OFFLOAD_TOPOLOGY_ACCOUNTING: &str =
 const OFFLOAD_TOPOLOGY_NATIVE_PARITY: &str =
     r#""$topology" queued-rust-native-parity "$GITHUB_WORKSPACE""#;
 
+const OFFLOAD_TOPOLOGY_ROUTING: &str =
+    r#""$topology" queued-rust-offload-routing "$GITHUB_WORKSPACE""#;
+const CI_TOPOLOGY_ROUTING: &str =
+    r#""$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-offload-routing "$GITHUB_WORKSPACE""#;
+const OFFLOAD_ROUTING_CAPTURE: &str = r#"python -X utf8 -B rust/tests/offload/verify_auto.py "$binary" "$evidence/auto.json" "$OFFLOAD_SHA" --capture-only"#;
+const OFFLOAD_ROUTING_REVIEW: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_routing -- \";
+const OFFLOAD_ROUTING_EVIDENCE: &str = r#""$evidence/auto.json" "$OFFLOAD_SHA" --binary "$binary" > "$evidence/auto-rust-review.json""#;
+const STORAGE_TEST: &str = "cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib registered_storage::tests";
+const UPDATE_SMOKE: &str = r#"node scripts/mac-update-smoke.mjs release "$RUNNER_TEMP/kvalah-macos-zip/release/examples/verify_macos_archive""#;
+
 fn check_offload_proof(lines: &[&str], policy: QueuePolicy) -> io::Result<()> {
     require(
         scalar(lines, 4, "if")?.is_none() && scalar(lines, 4, "continue-on-error")?.is_none(),
@@ -460,7 +471,9 @@ fn check_offload_proof(lines: &[&str], policy: QueuePolicy) -> io::Result<()> {
     )?;
     let install = required_script(lines, "Install test oracle and pinned tools")?;
     let contracts = required_script(lines, "Native Desktop Offload contracts and shared IPC")?;
-    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustNativeParity {
+    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustOffloadRouting {
+        (OFFLOAD_TOPOLOGY_ROUTING, OFFLOAD_PAIRED_RUST)
+    } else if policy >= QueuePolicy::QueuedRustNativeParity {
         (OFFLOAD_TOPOLOGY_NATIVE_PARITY, OFFLOAD_PAIRED_RUST)
     } else if policy >= QueuePolicy::QueuedRustOffloadAccounting {
         (OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_PAIRED_RUST)
@@ -657,6 +670,79 @@ fn check_native_parity(lines: &[&str]) -> io::Result<()> {
     )
 }
 
+fn check_migrated_acceptance_entrypoints(file: &str, job: &str, body: &[&str]) -> io::Result<()> {
+    match (file, job) {
+        (CI, "test") => require(
+            required_script(body, "Verify acceptance workflow topology")?
+                == [
+                    "rustup toolchain install 1.89.0 --profile minimal --no-self-update",
+                    r#"rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology""#,
+                    CI_TOPOLOGY_ROUTING,
+                ],
+            "CI must invoke the exact Rust topology policy",
+        ),
+        (CI, "mac-update") => {
+            let smoke = named_step(
+                body,
+                "Update an installed copy with the real helper, open and codesign",
+            )?;
+            require(
+                scalar(smoke, 8, "if")?.is_none()
+                    && scalar(smoke, 8, "continue-on-error")?.is_none()
+                    && scalar(smoke, 8, "run")? == Some(UPDATE_SMOKE),
+                "macOS update smoke must invoke the candidate Rust package checker",
+            )
+        }
+        (WORKSPACE, "verify") => require(
+            required_script(body, "Desktop, Worker, Coordinator and UI tests")?.last()
+                == Some(&STORAGE_TEST),
+            "Workspace must run the native Storage reconciliation tests",
+        ),
+        (OFFLOAD, "offload") => {
+            let script = required_script(body, "Native stdio acceptance and paired performance")?;
+            require(
+                script.first() == Some(&"set -euo pipefail")
+                    && script.windows(3).any(|calls| {
+                        calls
+                            == [
+                                OFFLOAD_ROUTING_CAPTURE,
+                                OFFLOAD_ROUTING_REVIEW,
+                                OFFLOAD_ROUTING_EVIDENCE,
+                            ]
+                    }),
+                "Offload routing acceptance requires original capture and the Rust verdict",
+            )
+        }
+        (NATIVE, "native") => {
+            let msrv = named_step(body, "Native ARM64 Rust 1.89.0 build")?;
+            let budget = [
+                "          - os: macos-26",
+                "            target: aarch64-apple-darwin",
+                "            binary: kvalah-ctl",
+                "            node_arch: arm64",
+                "            execution_minutes: 70",
+            ];
+            require(
+                scalar(body, 4, "timeout-minutes")? == Some("${{ matrix.execution_minutes }}")
+                    && body.windows(budget.len()).any(|row| row == budget)
+                    && scalar(msrv, 8, "if")? == Some(
+                        "${{ !cancelled() && matrix.target == 'aarch64-apple-darwin' && steps.locked_build.outcome == 'success' }}",
+                    )
+                    && scalar(msrv, 8, "continue-on-error")?.is_none()
+                    && msrv.contains(&"            set -euo pipefail")
+                    && msrv.contains(
+                        &"            time cargo +1.89.0 build --workspace --locked --target-dir target/msrv",
+                    )
+                    && msrv.contains(
+                        &"            time cargo +1.89.0 test --workspace --locked --target-dir target/msrv",
+                    ),
+                "ARM64 Native must keep its execution budget and both fail-closed MSRV commands",
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
@@ -710,6 +796,9 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
                 "mac-update" => check_macos_archive_use(body)?,
                 _ => {}
             }
+        }
+        if policy >= QueuePolicy::QueuedRustOffloadRouting {
+            check_migrated_acceptance_entrypoints(file, job, body)?;
         }
         for (name, runner) in names(job, body)? {
             let mac = MAC_JOBS
@@ -936,7 +1025,7 @@ mod tests {
     #[test]
     fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
         let accounting =
-            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_NATIVE_PARITY, OFFLOAD_TOPOLOGY_ACCOUNTING);
+            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_ROUTING, OFFLOAD_TOPOLOGY_ACCOUNTING);
         let legacy = accounting
             .replace(OFFLOAD_PAIRED_RUST, OFFLOAD_PAIRED_PYTHON)
             .replace(OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_TOPOLOGY_LEGACY);
@@ -971,8 +1060,62 @@ mod tests {
         ] {
             assert_ne!(OFFLOAD_SOURCE, weakened);
             assert!(
-                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustNativeParity).is_err()
+                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustOffloadRouting).is_err()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn actual_workflow_commands_use_the_same_migrated_policy() -> io::Result<()> {
+        let ci = CI_SOURCE.replace("\r\n", "\n");
+        let offload = OFFLOAD_SOURCE.replace("\r\n", "\n");
+        let native = NATIVE_SOURCE.replace("\r\n", "\n");
+        let workspace = include_str!("../../../../.github/workflows/workspace-cutover.yml")
+            .replace("\r\n", "\n");
+        let policy = QueuePolicy::QueuedRustOffloadRouting;
+        for (file, source, count) in [
+            (CI, &ci, 6),
+            (NATIVE, &native, 7),
+            (OFFLOAD, &offload, 3),
+            (WORKSPACE, &workspace, 3),
+        ] {
+            assert_eq!(verify_workflow(file, source, policy)?, count);
+        }
+        for (file, changed) in [
+            (
+                CI,
+                ci.replace(
+                    CI_TOPOLOGY_ROUTING,
+                    &CI_TOPOLOGY_ROUTING.replace(
+                        "queued-rust-offload-routing",
+                        "queued-rust-offload-accounting",
+                    ),
+                ),
+            ),
+            (
+                CI,
+                ci.replace(UPDATE_SMOKE, "node scripts/mac-update-smoke.mjs release"),
+            ),
+            (
+                OFFLOAD,
+                offload.replace(OFFLOAD_TOPOLOGY_ROUTING, OFFLOAD_TOPOLOGY_NATIVE_PARITY),
+            ),
+            (OFFLOAD, offload.replace(OFFLOAD_ROUTING_REVIEW, "true")),
+            (WORKSPACE, workspace.replace(STORAGE_TEST, "true")),
+            (
+                NATIVE,
+                native.replace("execution_minutes: 70", "execution_minutes: 60"),
+            ),
+            (
+                NATIVE,
+                native.replace(
+                    "time cargo +1.89.0 test --workspace --locked --target-dir target/msrv",
+                    "true",
+                ),
+            ),
+        ] {
+            assert!(verify_workflow(file, &changed, policy).is_err());
         }
         Ok(())
     }

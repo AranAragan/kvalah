@@ -66,7 +66,7 @@ jobs:
           topology="$RUNNER_TEMP/kvalah-offload-topology"
           if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi
           rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology"
-          "$topology" queued-rust-native-parity "$GITHUB_WORKSPACE"
+          "$topology" queued-rust-offload-routing "$GITHUB_WORKSPACE"
           npm ci --prefix offload --ignore-scripts --no-audit --no-fund
           python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt
       - name: Format, Clippy and native tests
@@ -81,6 +81,7 @@ jobs:
           cargo +1.89.0 check --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp -p kvalah-remote-offload
       - name: Native stdio acceptance and paired performance
         run: |
+          set -euo pipefail
           cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp
           binary=rust/target/release/kvalah-offload-mcp
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
