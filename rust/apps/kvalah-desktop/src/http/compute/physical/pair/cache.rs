@@ -154,10 +154,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     if readiness.is_none() && ((mode != "--cache-run" && !check_only) || !args.is_empty()) {
         return Err(invalid());
     }
+    // The UI read scope requires the same host grant on both provider platforms.
     let session = lab::check(path, &digest, scope, false)?;
-    if mode == "--cache-ui-qualification-readiness" && !session.anchored {
-        return Err(invalid());
-    }
     let mut monitor = Monitor::new(path, &req.uuid, true)?;
     monitor.coexist = crate::http::compute::physical::coexist::Runtime::new(&session, &digest)?;
     let policy = monitor.governor.policy();
