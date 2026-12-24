@@ -1,7 +1,7 @@
 // macOS CI smoke test of the self-update path on a real build (see mac-updater.cjs):
 // checksum from latest-mac.yml → ditto/plutil/xattr/codesign → helper swaps an "installed" copy in a
 // temporary Applications folder → relaunch with the real `open` → the new app writes its launch marker.
-// Usage: node scripts/mac-update-smoke.mjs [release-dir]
+// Usage: node scripts/mac-update-smoke.mjs <release-dir> <absolute-rust-checker>
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +25,10 @@ export function smokeLauncher(profile){
     ' --env KVALAH_SMOKE_TEST=1 --env KVALAH_MAC_UPDATE_SMOKE=1 "$@"\n';
 }
 
-async function runSmoke(dir){
+async function runSmoke(dir,checker){
+  if(!checker||!path.isAbsolute(checker)||!fs.lstatSync(checker).isFile()){
+    throw Error('An absolute path to the candidate Rust package checker is required');
+  }
   const version=pkg.version,arch=process.arch;
   const yml=mac.parseLatestYml(fs.readFileSync(path.join(dir,'latest-mac.yml'),'utf8'));
   const zip=mac.pickMacZip(yml,arch);if(!zip)throw Error('latest-mac.yml has no zip for '+arch);
@@ -55,27 +58,14 @@ async function runSmoke(dir){
       const helper=spawn('/bin/bash',[script],{stdio:'inherit',timeout:185_000});
       timer=setTimeout(()=>sleeper.kill(),1000);
       const [code]=await once(helper,'exit');
-      const log=fs.readFileSync(path.join(updates,'install.log'),'utf8');
-      console.log(log);
-      const result=JSON.parse(fs.readFileSync(path.join(updates,'result.json'),'utf8'));
-      if(code!==0||result.ok!==true||result.version!==version||!log.includes('update to '+version+' done')){
-        throw Error('Update helper failed for isolated profile');
-      }
-      const smoke=JSON.parse(fs.readFileSync(path.join(profile,'smoke-result.json'),'utf8'));
-      if(!smoke.composer||!smoke.review||!fs.existsSync(path.join(updates,'launched-'+version))){
-        throw Error('Updated application did not confirm its isolated launch');
-      }
-      if(fs.existsSync(path.join(app,'Contents','old-marker'))||fs.readdirSync(apps).join()!=='kvalah.app'){
-        throw Error('Update did not replace the bundle cleanly');
-      }
-      execFileSync('/usr/bin/codesign',['--verify','--deep','--strict',app]);
+      execFileSync(checker,['--check-update-smoke',scratch,version,code===null?'signal':String(code)],
+        {stdio:'inherit'});
     }finally{
       clearTimeout(timer);
       if(sleeper.exitCode===null&&sleeper.signalCode===null)sleeper.kill();
       await exited;
     }
     fs.rmSync(scratch,{recursive:true,force:true});
-    console.log('✔ macOS self-update smoke test passed ('+arch+', '+version+')');
   }catch(error){
     console.error('Preserved isolated update evidence at '+scratch);
     throw error;
@@ -83,6 +73,6 @@ async function runSmoke(dir){
 }
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  if(process.platform==='darwin')await runSmoke(path.resolve(process.argv[2]||'release'));
-  else console.log('macOS only');
+  if(process.platform!=='darwin')throw Error('macOS update smoke requires a native macOS runner');
+  await runSmoke(path.resolve(process.argv[2]||'release'),process.argv[3]);
 }

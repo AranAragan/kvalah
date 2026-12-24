@@ -17,6 +17,8 @@ mod macho;
 mod package_policy;
 #[path = "verify_macos_archive/package_smoke.rs"]
 mod package_smoke;
+#[path = "verify_macos_archive/package_update.rs"]
+mod package_update;
 #[cfg(test)]
 #[path = "verify_macos_archive/tests.rs"]
 mod tests;

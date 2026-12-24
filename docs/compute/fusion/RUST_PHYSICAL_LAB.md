@@ -114,11 +114,19 @@ and a Rust check of the package before and after native extraction. It checks
 case-folded member names, Unix modes and symlinks, Mach-O architecture and
 signature metadata, bundle identities and versions, and file CRCs. The macOS job retains the full package verification report with its provenance evidence.
 It still runs the OS signature, DMG, extracted launch and updater checks.
-The packaging driver uses the Rust verifier for ZIP structure, Developer ID
-metadata, production entitlements and the derived JSON report. Apple platform
-tools still perform codesign, notarization, image and launch checks. Supply a
-prebuilt checker in the lab to keep compilation outside the packaging window.
-The historical Python ZIP inspector remains available for offline comparison.
+The packaging driver uses the Rust verifier for ZIP structure, license bytes,
+Developer ID metadata, production entitlements, renderer smoke results and the
+derived JSON report. Apple platform tools perform codesign, notarization, image
+and LaunchServices checks. Install Rust 1.89.0 before entering the macOS lab
+window and pass an absolute prebuilt checker using
+`KVALAH_CI_MAC_ZIP_RUST_BIN`. The historical Python ZIP inspector and the Node
+license checker remain available for offline comparison.
+
+The self-update smoke runs the current application update helper in a disposable
+profile. The Rust checker reads the helper terminal, the launch marker, the
+renderer result and the installed application before checking its signature.
+Pass the same prebuilt checker as the second argument to
+`node scripts/mac-update-smoke.mjs release <absolute-rust-checker>`.
 
 ~~~text
 cargo +1.89.0 run --quiet --locked --release --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive -- <zip> <version> <arm64|x64>

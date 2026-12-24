@@ -1,4 +1,4 @@
-use super::{invalid, package_smoke, require};
+use super::{invalid, package_smoke, package_update, require};
 use kvalah_protocol::hash::sha256;
 use serde_json::{Value, json};
 use std::{
@@ -150,6 +150,12 @@ pub(super) fn handle(args: &[OsString]) -> io::Result<bool> {
         }
         [command, bundle, profile] if command == "--launch-smoke" => {
             package_smoke::launch(Path::new(bundle), Path::new(profile))?
+        }
+        [command, root, version, helper_status] if command == "--check-update-smoke" => {
+            let version = version
+                .to_str()
+                .ok_or_else(|| invalid("invalid update version"))?;
+            package_update::check(Path::new(root), version, helper_status)?
         }
         [command, path] if command == "--check-distribution" => {
             distribution(&report(Path::new(path))?)?

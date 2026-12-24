@@ -19,7 +19,7 @@ struct SmokeResult {
     review: bool,
 }
 
-fn verify_result(bytes: &[u8]) -> io::Result<()> {
+pub(super) fn verify_result(bytes: &[u8]) -> io::Result<()> {
     let result: SmokeResult = serde_json::from_slice(bytes)?;
     require(
         result.composer && result.review,

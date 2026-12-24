@@ -102,7 +102,7 @@ jobs:
           test -x "$KVALAH_CI_MAC_ZIP_RUST_BIN"
           npm run dist:mac -- arm64
       - name: Update an installed copy with the real helper, open and codesign
-        run: node scripts/mac-update-smoke.mjs release
+        run: node scripts/mac-update-smoke.mjs release "$RUNNER_TEMP/kvalah-macos-zip/release/examples/verify_macos_archive"
       - name: Write macOS package hashes
         run: |
           set -euo pipefail
