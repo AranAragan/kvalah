@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use kvalah_memory_lab::{
     android_control::{self, Status},
-    campaign_readiness::{self, UiMobileStart},
+    campaign_readiness::{self, MobileStart, UiMobileStart},
 };
 use std::net::{SocketAddrV4, TcpStream};
 
@@ -333,9 +333,9 @@ fn usb_command(
     )
 }
 
-/// Consume only the app's explicit UI qualification consent and request a
-/// scoped observation. The handset does not reserve a transfer or bind TCP here.
-pub(super) fn prepare_ui(
+/// Prepare an observation through the consent corresponding to this read grant.
+/// The handset does not reserve a transfer or bind TCP here.
+pub(super) fn prepare_scoped(
     authority: &Directory,
     expected: &fragment::Plan,
     protocol: &str,
@@ -344,25 +344,18 @@ pub(super) fn prepare_ui(
     before_submit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<bool> {
     ensure(
-        matches!(&expected.fragment, ReadGrant::UiQualification(_))
-            && expected.fragment.planned_role() == Some(Role::S21)
-            && pin(scope),
-        "S21 prepare requires the exact UI read grant",
+        expected.fragment.planned_role() == Some(Role::S21) && pin(scope),
+        "S21 prepare requires the exact read grant",
     )?;
+    let stage = match &expected.fragment {
+        ReadGrant::UiQualification(_) => Prepare::Ui,
+        ReadGrant::Campaign(grant) => Prepare::Campaign(grant.cache),
+        _ => return Err(invalid()),
+    };
     let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
     verify_usb_attachment(&enrolled, deadline)?;
     verify_unlocked(&enrolled, deadline)?;
     let run = expected.fragment.run();
-    match usb_status(&enrolled, deadline, run)? {
-        Status::SignedObservation { .. } => return Ok(false),
-        Status::UiQualificationArmed => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "S21 has no pending local consent for the registered UI qualification",
-            ));
-        }
-    }
     let at: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -375,35 +368,71 @@ pub(super) fn prepare_ui(
         .ok_or_else(invalid)?
         .min(at.checked_add(899_000).ok_or_else(invalid)?);
     ensure(expires > at, "S21 qualification consent expired")?;
+    submit_preparation(
+        stage,
+        usb_status(&enrolled, deadline, run)?,
+        before_submit,
+        || {
+            let (operation, cache) = match stage {
+                Prepare::Ui => ("prepare-ui", 0),
+                Prepare::Campaign(cache) => ("prepare", u16::from(cache)),
+            };
+            let reply = usb_command(
+                &enrolled,
+                deadline,
+                operation,
+                run,
+                &[
+                    "--es",
+                    "mt013_scope",
+                    scope,
+                    "--ei",
+                    "mt013_cache",
+                    &cache.to_string(),
+                    "--el",
+                    "mt013_expires_ms",
+                    &expires.to_string(),
+                ],
+            )?;
+            android_control::verify_submission(&reply)
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Prepare {
+    Ui,
+    Campaign(campaign::Cache),
+}
+
+fn submit_preparation(
+    stage: Prepare,
+    status: Status,
+    before_submit: impl FnOnce() -> io::Result<()>,
+    submit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    match (stage, status) {
+        (_, Status::SignedObservation { .. }) => return Ok(false),
+        (Prepare::Ui, Status::UiQualificationArmed) | (Prepare::Campaign(_), Status::Armed) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "S21 has no local consent for this protected read grant",
+            ));
+        }
+    }
     before_submit()?;
-    let reply = usb_command(
-        &enrolled,
-        deadline,
-        "prepare-ui",
-        run,
-        &[
-            "--es",
-            "mt013_scope",
-            scope,
-            "--ei",
-            "mt013_cache",
-            "0",
-            "--el",
-            "mt013_expires_ms",
-            &expires.to_string(),
-        ],
-    )?;
-    android_control::verify_submission(&reply)?;
+    submit()?;
     Ok(true)
 }
 
-pub(super) struct PreparedUiPhone {
+pub(super) struct PreparedPhone {
     enrolled: Enrollment,
     deadline: Instant,
     run: String,
 }
 
-impl PreparedUiPhone {
+impl PreparedPhone {
     pub(super) fn start(
         &self,
         raw: &[u8],
@@ -415,16 +444,48 @@ impl PreparedUiPhone {
         ensure(
             checked.scope == expected.scope
                 && checked.generation == expected.generation
-                && checked.read_grant == expected.read_grant
-                && raw.len() <= 11_000,
+                && checked.read_grant == expected.read_grant,
             "S21 UI start proof does not match the fresh protected scope",
         )?;
-        let end = Instant::now() + Duration::from_millis(checked.fresh_until_ms - wall);
+        self.submit_start("start-ui", raw, checked.fresh_until_ms)
+    }
+
+    pub(super) fn start_campaign(
+        &self,
+        raw: &[u8],
+        expected: &MobileStart,
+        coordinator: &str,
+    ) -> io::Result<()> {
+        let checked =
+            campaign_readiness::mobile_start(raw, coordinator, super::full_gate::now_ms()?)?;
+        ensure(
+            checked.scope == expected.scope
+                && checked.generation == expected.generation
+                && checked.read_grant == expected.read_grant
+                && checked.issued_ms == expected.issued_ms
+                && checked.fresh_until_ms == expected.fresh_until_ms
+                && checked.expires_ms == expected.expires_ms,
+            "S21 campaign start proof does not match the fresh protected scope",
+        )?;
+        self.submit_start("start", raw, checked.fresh_until_ms)
+    }
+
+    fn submit_start(
+        &self,
+        operation: &'static str,
+        raw: &[u8],
+        fresh_until_ms: u64,
+    ) -> io::Result<()> {
+        let now = Instant::now();
+        let remaining = fresh_until_ms
+            .checked_sub(super::full_gate::now_ms()?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "S21 start proof expired"))?;
+        ensure(raw.len() <= 8192, "S21 start proof exceeds its bound")?;
         let token = URL_SAFE_NO_PAD.encode(raw);
         let reply = usb_command(
             &self.enrolled,
-            self.deadline.min(end),
-            "start-ui",
+            self.deadline.min(now + Duration::from_millis(remaining)),
+            operation,
             &self.run,
             &["--es", "mt013_start_b64", &token],
         )?;
@@ -434,7 +495,7 @@ impl PreparedUiPhone {
     pub(super) fn confirm_listener(&self, fresh_until_ms: u64) -> io::Result<()> {
         let remaining = fresh_until_ms
             .checked_sub(super::full_gate::now_ms()?)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "S21 UI start proof expired"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "S21 start proof expired"))?;
         let deadline = self
             .deadline
             .min(Instant::now() + Duration::from_millis(remaining));
@@ -448,21 +509,23 @@ impl PreparedUiPhone {
             }
         }
         Err(io::Error::other(
-            "S21 UI start submitted without a confirmed listener",
+            "S21 start submitted without a confirmed listener",
         ))
     }
 }
 
-pub(super) fn ui_ready(
+pub(super) fn prepared_readiness(
     authority: &Directory,
     expected: &fragment::Plan,
     protocol: &str,
     session: &lab::Session,
-) -> io::Result<PreparedUiPhone> {
+) -> io::Result<PreparedPhone> {
     ensure(
-        matches!(&expected.fragment, ReadGrant::UiQualification(_))
-            && expected.fragment.planned_role() == Some(Role::S21),
-        "S21 start requires the exact UI read grant",
+        matches!(
+            &expected.fragment,
+            ReadGrant::UiQualification(_) | ReadGrant::Campaign(_)
+        ) && expected.fragment.planned_role() == Some(Role::S21),
+        "S21 start requires the exact protected read grant",
     )?;
     let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
     verify_usb_attachment(&enrolled, deadline)?;
@@ -473,9 +536,9 @@ pub(super) fn ui_ready(
             usb_status(&enrolled, deadline, run)?,
             Status::SignedObservation { .. }
         ),
-        "S21 has no prepared readiness observation for the registered UI run",
+        "S21 has no prepared readiness observation for this protected run",
     )?;
-    Ok(PreparedUiPhone {
+    Ok(PreparedPhone {
         enrolled,
         deadline,
         run: run.to_owned(),
@@ -531,7 +594,7 @@ pub(super) fn qualification_status(
     ensure(
         matches!(
             &expected.fragment,
-            ReadGrant::UiQualification(_) | ReadGrant::Qualification(_)
+            ReadGrant::UiQualification(_) | ReadGrant::Campaign(_) | ReadGrant::Qualification(_)
         ) && expected.fragment.planned_role() == Some(Role::S21),
         "phone status requires the registered qualification read grant for S21",
     )?;
@@ -626,7 +689,7 @@ pub(super) fn observe(
     verify_unlocked(&enrolled, deadline)?;
     if matches!(
         &expected.fragment,
-        ReadGrant::UiQualification(_) | ReadGrant::Qualification(_)
+        ReadGrant::UiQualification(_) | ReadGrant::Campaign(_) | ReadGrant::Qualification(_)
     ) {
         verify_usb_attachment(&enrolled, deadline)?;
         ensure(
@@ -634,7 +697,7 @@ pub(super) fn observe(
                 usb_status(&enrolled, deadline, expected.fragment.run())?,
                 Status::Listening
             ),
-            "S21 has no confirmed listener for the registered qualification run",
+            "S21 has no confirmed listener for this protected run",
         )?;
     }
     let now = std::time::SystemTime::now()
@@ -668,6 +731,54 @@ mod tests {
         "  Display id 0: DisplayInfo{\"Built-in Screen\", displayId 0, ",
         "state ON, committedState ON, type INTERNAL}, DisplayMetrics{}, isValid=true\n"
     );
+
+    #[test]
+    fn campaign_preparation_needs_series_consent_and_claims_before_submission() -> io::Result<()> {
+        let calls = Cell::new(0);
+        let claim = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let send = || {
+            assert_eq!(calls.get(), 1);
+            calls.set(2);
+            Ok(())
+        };
+        let campaign = Prepare::Campaign(campaign::Cache::Verified);
+        for state in [
+            Status::Busy,
+            Status::Checking,
+            Status::QualificationArmed,
+            Status::UiQualificationArmed,
+            Status::Listening,
+            Status::LocalConsentRequired,
+        ] {
+            assert!(submit_preparation(campaign, state, claim, send).is_err());
+        }
+        assert!(!submit_preparation(
+            campaign,
+            Status::SignedObservation {
+                observation: Value::Null,
+                original: Vec::new(),
+            },
+            claim,
+            send,
+        )?);
+        assert!(submit_preparation(Prepare::Ui, Status::Armed, claim, send).is_err());
+        assert!(
+            submit_preparation(
+                campaign,
+                Status::Armed,
+                || Err(io::Error::other("revoked before claim")),
+                send,
+            )
+            .is_err()
+        );
+        assert_eq!(calls.get(), 0);
+        assert!(submit_preparation(campaign, Status::Armed, claim, send)?);
+        assert_eq!(calls.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn cache_slot_never_dispatches_without_consent_or_when_a_previous_submission_exists()

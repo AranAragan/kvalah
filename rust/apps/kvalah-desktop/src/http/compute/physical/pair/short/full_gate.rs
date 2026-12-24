@@ -29,6 +29,18 @@ struct BuildEvidence {
 struct Approved {
     approval: EvidenceApproval,
     build: BuildEvidence,
+    verifier_pin: String,
+    seal_pin: String,
+}
+
+impl Approved {
+    fn revalidate(&self, authority: &Directory) -> io::Result<()> {
+        let (_, verifier_pin, seal_pin) = read_approval(authority, &self.approval.index)?;
+        ensure(
+            verifier_pin == self.verifier_pin && seal_pin == self.seal_pin,
+            "campaign verifier or approval changed during readiness",
+        )
+    }
 }
 
 pub(super) struct BoundGrant<'a> {
@@ -202,7 +214,7 @@ fn approved(
         "unsupported campaign evidence index schema",
     )?;
     validate_sources(&index.files)?;
-    let (approval, _, _) = read_approval(authority, pin)?;
+    let (approval, verifier_pin, seal_pin) = read_approval(authority, pin)?;
     ensure(
         approval.index == pin
             && index.commit == approval.commit
@@ -326,7 +338,12 @@ fn approved(
         memory_evidence::primary_ui_cuda(&evidence, authority, &documents, &anchors)?;
         memory_evidence::stop_probe::primary_acknowledgements(&evidence, &documents, &anchors)?;
     }
-    Ok(Approved { approval, build })
+    Ok(Approved {
+        approval,
+        build,
+        verifier_pin,
+        seal_pin,
+    })
 }
 
 fn require_primary_fragments(
@@ -377,7 +394,9 @@ fn verify_current(
 ) -> io::Result<campaign_readiness::MobileStart> {
     let admission = bound.admission;
     let grant = bound.grant();
-    let Approved { approval, build } = approved;
+    let Approved {
+        approval, build, ..
+    } = approved;
     let mobile = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
     phone::verify_build(authority, mobile, &build.android_apk, &build.android_native)?;
     let grants = admission.read_grant_subjects()?;
@@ -405,22 +424,141 @@ fn verify_current(
             read_grant: None,
         },
     );
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid())?
-        .as_millis();
-    campaign_readiness::verify_readiness(
-        raw,
-        &grant,
-        approval,
-        devices,
-        u64::try_from(now).map_err(|_| invalid())?,
-    )
-    .map_err(|_| {
-        io::Error::other(
-            "campaign readiness is missing, stale or not signed by its enrolled devices",
+    let started = Instant::now();
+    let now = now_ms()?;
+    let readiness = campaign_readiness::verify_readiness(raw, &grant, approval, devices, now)
+        .map_err(|_| {
+            io::Error::other(
+                "campaign readiness is missing, stale or not signed by its enrolled devices",
+            )
+        })?;
+    approved.revalidate(authority)?;
+    recheck_freshness(&readiness, now_ms()?, started.elapsed())?;
+    Ok(readiness)
+}
+
+fn recheck_freshness(
+    readiness: &campaign_readiness::MobileStart,
+    now: u64,
+    elapsed: Duration,
+) -> io::Result<()> {
+    if readiness.issued_ms > now
+        || now > readiness.fresh_until_ms
+        || readiness.fresh_until_ms >= readiness.expires_ms
+        || elapsed.as_millis()
+            > u128::from(readiness.fresh_until_ms.saturating_sub(readiness.issued_ms))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "campaign readiness expired during verification",
+        ));
+    }
+    Ok(())
+}
+
+pub(in super::super) fn prepare_phone(
+    admission: &Admission,
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+    config: &str,
+    session: &lab::Session,
+    claim: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let bound = bind(admission, recipe, config, session, authority)?;
+    let approval = approved(admission, profile, authority, false)?;
+    let peer = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
+    phone::verify_build(
+        authority,
+        peer,
+        &approval.build.android_apk,
+        &approval.build.android_native,
+    )?;
+    let scope = campaign_readiness::session_scope(&bound.grant(), &approval.approval)?;
+    let submitted = phone::prepare_scoped(
+        authority,
+        peer,
+        &recipe.packet.protocol,
+        session,
+        &scope,
+        || {
+            approval.revalidate(authority)?;
+            claim()
+        },
+    )?;
+    println!(
+        "{}",
+        json!({"generation": session.generation.to_string(), "scope":scope, "submitted": submitted})
+    );
+    Ok(())
+}
+
+pub(in super::super) fn start_phone(
+    admission: &Admission,
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+    config: &str,
+    session: &lab::Session,
+    claim: impl FnOnce() -> io::Result<fs::File>,
+) -> io::Result<()> {
+    let bound = bind(admission, recipe, config, session, authority)?;
+    let approval = approved(admission, profile, authority, false)?;
+    let peer = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
+    phone::verify_build(
+        authority,
+        peer,
+        &approval.build.android_apk,
+        &approval.build.android_native,
+    )?;
+    let connection = Instant::now();
+    let handset = phone::prepared_readiness(authority, peer, &recipe.packet.protocol, session)?;
+    let management_ms = connection.elapsed().as_millis();
+    let observations = read(profile, "session-readiness.json", 65536)?;
+    let verified_at = Instant::now();
+    let proof = verify_current(&bound, authority, &approval, &observations)?;
+    let seal = campaign_readiness::issue_mobile_start(&proof, &session.identity)?;
+    let transition = claim()?;
+    let submission = Instant::now();
+    submit_phone_once(
+        profile,
+        session.generation,
+        || {
+            approval.revalidate(authority)?;
+            recheck_freshness(&proof, now_ms()?, verified_at.elapsed())
+        },
+        || handset.start_campaign(&seal, &proof, &session.identity),
+    )?;
+    drop(transition);
+    let submitted_ms = submission.elapsed().as_millis();
+    handset.confirm_listener(proof.fresh_until_ms)?;
+    println!(
+        "{}",
+        json!({
+            "generation":session.generation.to_string(),"phone_generation":proof.generation,
+            "scope":proof.scope,"listener_confirmed":true,"proof_sha256":lab::digest(&seal),
+            "ready_check_ms":management_ms,"submit_ms":submitted_ms,
+            "submit_to_listener_ms":submission.elapsed().as_millis(),
+            "fresh_until_ms":proof.fresh_until_ms
+        })
+    );
+    Ok(())
+}
+
+fn submit_phone_once(
+    profile: &Directory,
+    generation: u64,
+    current: impl FnOnce() -> io::Result<()>,
+    submit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    current()?;
+    profile
+        .create(
+            "mt013-phone-start-issued",
+            generation.to_string().as_bytes(),
         )
-    })
+        .map_err(io::Error::other)?;
+    submit()
 }
 
 pub(in super::super) fn require_current(
@@ -547,6 +685,50 @@ pub(super) fn sign_msi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_claim_rechecks_freshness_and_does_not_retry_an_unknown_submission() -> io::Result<()> {
+        use std::cell::Cell;
+        let scratch = tempfile::tempdir()?;
+        let profile = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let proof = campaign_readiness::MobileStart {
+            scope: "fixture".into(),
+            generation: "2".into(),
+            read_grant: "fixture".into(),
+            issued_ms: 1000,
+            fresh_until_ms: 1020,
+            expires_ms: 1100,
+        };
+        let sends = Cell::new(0);
+        let send = || {
+            sends.set(sends.get() + 1);
+            Err(io::Error::other("fixture: missing USB acknowledgement"))
+        };
+        recheck_freshness(&proof, 1020, Duration::from_millis(20))?;
+        for (wall, elapsed) in [(999, 0), (1021, 0), (1018, 21)] {
+            let check = || recheck_freshness(&proof, wall, Duration::from_millis(elapsed));
+            let error = submit_phone_once(&profile, 1, check, send).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+        assert_eq!(sends.get(), 0);
+        assert!(
+            profile
+                .read("mt013-phone-start-issued", 64)
+                .map_err(io::Error::other)?
+                .is_none()
+        );
+        assert!(submit_phone_once(&profile, 1, || Ok(()), send).is_err());
+        assert!(submit_phone_once(&profile, 1, || Ok(()), send).is_err());
+        assert_eq!(sends.get(), 1);
+        assert_eq!(
+            profile
+                .read("mt013-phone-start-issued", 64)
+                .map_err(io::Error::other)?
+                .as_deref(),
+            Some(b"1".as_slice())
+        );
+        Ok(())
+    }
 
     #[test]
     fn exact_inventory_rejects_each_omission_and_extra_entry() -> io::Result<()> {

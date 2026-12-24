@@ -336,9 +336,11 @@ impl Admission {
         ensure(
             matches!(
                 self.plan.selection,
-                Selection::ScoreUiQualificationV1 | Selection::ScoreShortCacheV1
+                Selection::ScoreUiQualificationV1
+                    | Selection::ScoreShortCacheV1
+                    | Selection::ScoreFour
             ),
-            "phone status needs a registered short qualification",
+            "phone status requires a protected read grant",
         )?;
         phone::qualification_status(
             authority,

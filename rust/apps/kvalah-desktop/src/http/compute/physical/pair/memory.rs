@@ -339,6 +339,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-campaign-readiness"
                 | "--memory-campaign-observation-request"
                 | "--memory-campaign-assemble-readiness"
+                | "--memory-campaign-phone-prepare"
+                | "--memory-campaign-phone-status"
                 | "--memory-campaign-phone-start"
                 | "--memory-campaign-phone-refresh"
         )
@@ -673,19 +675,32 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         check(args.is_empty() || captured_short)?;
         None
     };
-    let session = lab::check(path, &pinning, &scope, false)?;
+    let campaign_phone_status = mode == "--memory-campaign-phone-status";
+    let session = lab::check(path, &pinning, &scope, campaign_phone_status)?;
+    let phone_transition = || claim_phone_transition(path, &d, &pinning, &scope, &session);
+    if mode == "--memory-campaign-phone-prepare" {
+        let admission = short::prepare(path, &d, &plan)?;
+        return short::full_gate::prepare_phone(
+            &admission,
+            &d,
+            &root,
+            &plan,
+            &pinning,
+            &session,
+            || {
+                let _transition = phone_transition()?;
+                d.create(
+                    "mt013-campaign-phone-prepare-issued",
+                    session.generation.to_string().as_bytes(),
+                )
+                .map_err(io::Error::other)
+            },
+        );
+    }
     if mode == "--memory-ui-qualification-phone-prepare" {
         let admission = short::prepare(path, &d, &plan)?;
         let claim = || {
-            let _transition = transition_lock(&d)?;
-            let current = lab::check(path, &pinning, &scope, false)?;
-            check(
-                current.generation == session.generation
-                    && current.receipt == session.receipt
-                    && !path.join("short-network-consumed").try_exists()?
-                    && !path.join("consumed").try_exists()?
-                    && !path.join("mt013-phone-start-issued").try_exists()?,
-            )?;
+            let _transition = phone_transition()?;
             d.create(
                 "mt013-ui-phone-prepare-issued",
                 session.generation.to_string().as_bytes(),
@@ -705,31 +720,49 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             claim,
         );
     }
-    if cache_phone_status || mode == "--memory-ui-qualification-phone-status" {
+    if campaign_phone_status
+        || cache_phone_status
+        || mode == "--memory-ui-qualification-phone-status"
+    {
         let admission = short::prepare(path, &d, &plan)?;
         let status = admission.phone_status(&root, &plan, &session)?;
         let _transition = transition_lock(&d)?;
-        let current = lab::check(path, &pinning, &scope, false)?;
+        let current = lab::check(path, &pinning, &scope, campaign_phone_status)?;
         check(current.generation == session.generation && current.receipt == session.receipt)?;
         let mut output = serde_json::to_value(&status)?;
-        if let kvalah_memory_lab::android_control::Status::SavedOutcome { outcome, original } =
-            status
-        {
-            let file = format!("mt013-s21-outcome-{}.json", session.generation);
-            match d.read(&file, 8192).map_err(io::Error::other)? {
-                Some(existing) => check(existing == original)?,
-                None => d.create(&file, &original).map_err(io::Error::other)?,
+        use kvalah_memory_lab::android_control::Status;
+        match status {
+            Status::SavedOutcome { outcome, original } => {
+                let file = format!("mt013-s21-outcome-{}.json", session.generation);
+                keep_phone_record(&d, &file, &original)?;
+                output["outcome_sha256"] = json!(lab::digest(&original));
+                output["scope"] =
+                    json!({"generation":session.generation.to_string(),"route":plan.route_sha256});
+                output["signed_wire"] = match kvalah_memory_lab::android_wire::verify(
+                    &outcome,
+                    &admission.phone_wire_anchors()?,
+                ) {
+                    Ok(wire) => json!({"verified": true, "observation": wire}),
+                    Err(error) => json!({"verified": false, "reason": error.to_string()}),
+                };
             }
-            output["outcome_sha256"] = json!(lab::digest(&original));
-            output["scope"] =
-                json!({"generation": session.generation.to_string(), "route": plan.route_sha256});
-            output["signed_wire"] = match kvalah_memory_lab::android_wire::verify(
-                &outcome,
-                &admission.phone_wire_anchors()?,
-            ) {
-                Ok(wire) => json!({"verified": true, "observation": wire}),
-                Err(error) => json!({"verified": false, "reason": error.to_string()}),
-            };
+            Status::SignedObservation { original, .. } if !cache_phone_status => {
+                let generation = session.generation.to_string();
+                let publish = lab::check(path, &pinning, &scope, false).is_ok_and(|live| {
+                    live.generation == session.generation && live.receipt == session.receipt
+                }) && !marker_matches(&d, "mt013-phone-start-issued", &generation)?
+                    && !marker_matches(&d, "short-network-consumed", &generation)?
+                    && !marker_matches(&d, "consumed", &generation)?;
+                let member = if campaign_phone_status {
+                    "readiness-s21.json"
+                } else {
+                    "ui-readiness-s21.json"
+                };
+                keep_phone_readiness(&d, member, &original, publish)?;
+                output["observation_sha256"] = json!(lab::digest(&original));
+                output["ready_input_recorded"] = json!(publish);
+            }
+            _ => {}
         }
         println!("{output}");
         return Ok(());
@@ -814,22 +847,21 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     }
     if mode == "--memory-campaign-phone-start" {
         check(std::env::current_dir()?.canonicalize()? == path.canonicalize()?)?;
-        check(
-            !path.join("short-network-consumed").try_exists()?
-                && !path.join("consumed").try_exists()?,
-        )?;
+        drop(phone_transition()?);
         let admission = short::prepare(path, &d, &plan)?;
-        let start =
-            short::full_gate::require_current(&admission, &d, &root, &plan, &pinning, &session)?;
-        let seal =
-            kvalah_memory_lab::campaign_readiness::issue_mobile_start(&start, &session.identity)?;
-        d.create(
-            "mt013-phone-start-issued",
-            session.generation.to_string().as_bytes(),
-        )
-        .map_err(io::Error::other)?;
-        println!("{}", String::from_utf8(seal).map_err(io::Error::other)?);
-        return Ok(());
+        return short::full_gate::start_phone(
+            &admission,
+            &d,
+            &root,
+            &plan,
+            &pinning,
+            &session,
+            || {
+                let lock = phone_transition()?;
+                require_clear_duty(&root)?;
+                Ok(lock)
+            },
+        );
     }
     if matches!(
         mode.to_str(),
@@ -890,15 +922,22 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let admission = short::prepare(path, &d, &plan)?;
             admission.references(&root)?;
             if campaign_command {
-                short::full_gate::require_current(
-                    &admission, &d, &root, &plan, &pinning, &session,
-                )?;
+                check(marker_matches(
+                    &d,
+                    "mt013-phone-start-issued",
+                    &binding.generation,
+                )?)?;
             }
             if !ui_run {
                 if stop_window_requested {
                     short::ui_gate::stop_window::armed(&admission, &ui_launch())?;
                 }
                 admission.authorize(&root, &plan, &session)?;
+            }
+            if campaign_command {
+                short::full_gate::require_current(
+                    &admission, &d, &root, &plan, &pinning, &session,
+                )?;
             }
             Some(binding)
         } else {
@@ -1195,14 +1234,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 &admission, &d, &root, &plan, &pinning, &session, traffic,
             );
         }
-        if campaign_command {
-            if short_preflight {
-                short::full_gate::require_static(&admission, &d, &root)?;
-            } else {
-                short::full_gate::require_current(
-                    &admission, &d, &root, &plan, &pinning, &session,
-                )?;
-            }
+        if campaign_command && short_preflight {
+            short::full_gate::require_static(&admission, &d, &root)?;
         }
         let references = if transfer_only {
             None
@@ -1213,7 +1246,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         if short_preflight || cache_phone_start {
             admission.predecessor(&root, &plan)?;
         } else if !transfer_only || saved.is_none() {
+            if campaign_command {
+                check(marker_matches(&d, "mt013-phone-start-issued", &generation)?)?;
+            }
             admission.authorize(&root, &plan, &session)?;
+        }
+        if campaign_command && !short_preflight {
+            short::full_gate::require_current(&admission, &d, &root, &plan, &pinning, &session)?;
         }
         if transfer_only || saved.is_none() {
             let cpu = if let Some(cpu) = ui_scorer_cpu {
@@ -1966,6 +2005,79 @@ fn transition_lock(dir: &Directory) -> io::Result<fs::File> {
         .map_err(io::Error::other)?;
     lock.lock()?;
     Ok(lock)
+}
+
+fn claim_phone_transition(
+    path: &Path,
+    profile: &Directory,
+    config: &str,
+    scope: &str,
+    accepted: &lab::Session,
+) -> io::Result<fs::File> {
+    let lock = transition_lock(profile)?;
+    let current = lab::check(path, config, scope, false)?;
+    check(current.generation == accepted.generation && current.receipt == accepted.receipt)?;
+    let generation = current.generation.to_string();
+    for marker in [
+        "short-network-consumed",
+        "consumed",
+        "mt013-phone-start-issued",
+    ] {
+        check(!marker_matches(profile, marker, &generation)?)?;
+    }
+    Ok(lock)
+}
+
+fn keep_phone_record(dir: &Directory, name: &str, raw: &[u8]) -> io::Result<()> {
+    match dir.read(name, 8192).map_err(io::Error::other)? {
+        Some(prior) => check(raw == prior),
+        None => dir.create(name, raw).map_err(io::Error::other),
+    }
+}
+
+fn keep_phone_readiness(dir: &Directory, name: &str, raw: &[u8], publish: bool) -> io::Result<()> {
+    let keep = |bytes: &[u8]| {
+        keep_phone_record(
+            dir,
+            &format!("s21-readiness-{}.json", lab::digest(bytes)),
+            bytes,
+        )
+    };
+    keep(raw)?;
+    if !publish {
+        return Ok(());
+    }
+    match dir.read(name, 8192).map_err(io::Error::other)? {
+        Some(prior) if prior == raw => Ok(()),
+        Some(prior) => {
+            keep(&prior)?;
+            dir.replace_checked(name, &prior, raw)
+                .map_err(io::Error::other)
+        }
+        None => dir.create(name, raw).map_err(io::Error::other),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phone_readiness_refresh_preserves_originals_and_only_updates_a_live_pointer() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let dir = Directory::open(scratch.path()).map_err(io::Error::other)?;
+    let name = "readiness-s21.json";
+    let first = br#"{ "payload": "first" }"#;
+    let newer = br#"{"payload":"newer"}"#;
+    let read = |name: &str| dir.read(name, 8192).map_err(io::Error::other);
+    keep_phone_readiness(&dir, name, first, true)?;
+    keep_phone_readiness(&dir, name, newer, false)?;
+    assert_eq!(read(name)?.as_deref(), Some(first.as_slice()));
+    keep_phone_readiness(&dir, name, newer, true)?;
+    keep_phone_readiness(&dir, name, newer, true)?;
+    assert_eq!(read(name)?.as_deref(), Some(newer.as_slice()));
+    for original in [first.as_slice(), newer.as_slice()] {
+        let member = format!("s21-readiness-{}.json", lab::digest(original));
+        assert_eq!(read(&member)?.as_deref(), Some(original));
+    }
+    Ok(())
 }
 
 fn marker_matches(dir: &Directory, name: &str, generation: &str) -> io::Result<bool> {

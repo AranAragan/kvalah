@@ -186,12 +186,10 @@ binary. Verify the package, the old signing certificate, native image and
 phone identity. Stage the new image digests in the private S21 enrollment
 before qualifying a new candidate. Keep old evidence and credentials out of Git.
 
-The Windows lab helper `android/s21_control.py` takes `--enrollment PATH` using
-the same private `mt012-s21-enrollment.json` schema as Desktop. It checks the
-SDK executable, authorized USB serial, device model, Wi-Fi address, installed
-images, keyguard and app identity. Use `open --ensure-adb` to start the
-local ADB server if required and bring up the app from the unlocked home
-screen. It will leave other apps alone. Desktop itself remains read-only.
+For a protected campaign, Desktop uses the registered Android SDK executable
+and the existing authorized ADB server. It checks the USB serial, device
+model, Wi-Fi address, installed images, keyguard and app identity against the
+private enrollment. The app requires its own local consent.
 
 Select **Автозапуск с MSI · 4 часа** and confirm **Разрешить серию** on
 the phone once. This optional window applies only to the pinned lab MSI
@@ -201,35 +199,37 @@ failure, expiry or process death revokes the window. Opening the app,
 returning to it and submitting an intent do not give consent. Manual
 single-session and quota modes remain separate.
 
-Run the helper with `python -I -B`. Supply a fresh 16-character lowercase
-hexadecimal `--run` from the authorized S21 route for each operation below.
+The commands take the existing protected profile with a fresh 16-character
+lowercase hexadecimal run identifier in the admitted S21 route.
 The USB receiver is registered while the lab activity is visible and requires
 the sender to hold the system DUMP permission. The APK requests no such permission.
 
-* `status` reports the current state. Exit 3 requests local consent. A refusal
-  or an uncertain management result exits 2. Query state before any retry.
-  With the same `--run` it can report an observed listener or return the
-  saved terminal outcome. Verify the signed native trace against the enrolled
-  phone pin, exact read grant and reservation with
-  `kvalah-desktop --memory-verify-android-wire <outcome.json> <anchors.json>`.
-  Derive the anchors from the enrolled route and grant. A signed listener-only
-  outcome establishes readiness to accept a connection for that historical attempt.
-  Treat missing receipts as unknown and reconcile through the regular authority.
-* `short` is for an already prepared and authorized [1,2,3] run only. After
-  submission observe the actual native child, service and consent with the
-  existing supervisor. The native endpoint allows precisely the first 15
-  ordered cold S21 reads and X. It rejects writes and all other objects.
-* `qualify-cache` uses a separate **Автозапуск с MSI · одна проверка кэша**
-  confirmation. It permits one session with 12 pinned S21 reads and X.
-  The phone revokes this window when the session ends.
-* `prepare` takes a JSON object on stdin with `scope` from the signed MSI
-  observation, `run`, `cache` (0 or 512) and `expires_ms`. Feed the returned
-  observation into the existing independent Desktop verification. Its
-  freshness limit is five seconds. Overlap fresh measurements of the peers.
-* `start` takes only the original signed JSON from `--memory-campaign-phone-start`
-  on stdin for this run. Before opening a socket the native guard still checks
-  the MSI signature, fresh scope, generation, read grant, expiry and replay state.
-  No full campaign may run until every existing gate passes.
+1. After native consent and static verification, run
+   `kvalah-desktop <profile> --memory-campaign-phone-prepare`. Desktop derives
+   the scope, cache and expiry from the admitted profile. Android prepares a
+   signed observation without reserving traffic or opening its listener.
+2. Refresh the observation with `--memory-campaign-phone-refresh` when needed.
+   `--memory-campaign-phone-status` saves the original observation beside the
+   live `readiness-s21.json` input. Collect the other three observations in
+   parallel, then run `--memory-campaign-assemble-readiness`. The native
+   verifier checks the four signatures, scope, image identities, budgets and
+   the five-second freshness limit.
+3. From the protected profile run `--memory-campaign-phone-start`. Desktop
+   rechecks the grant and independent approval, records the one-time submission
+   and sends the signed proof directly over authorized USB. Android verifies
+   scope, generation, read grant, expiry and replay state before opening its
+   listener. Desktop confirms the exact listener without connecting to it.
+   The protected runner rechecks readiness before starting on MSI.
+4. Use `--memory-campaign-phone-status` after a lost response. A saved outcome
+   is returned for the same run and the native trace is checked against the
+   enrolled pin, read grant and reservation. A missing receipt leaves the
+   outcome unknown. Keep the one-time submission marker and use authority
+   recovery to reconcile the attempt.
+
+The separate **Автозапуск с MSI · одна проверка кэша** confirmation authorizes
+one [1,2,3] session with 12 pinned S21 reads and X through
+`--memory-short-phone-qualify`. The older `android/s21_control.py` and its
+tests are available for historical reproduction.
 
 USB manages the app only. Read results exclusively via Kvalah mTLS. A
 submitted command is not a transfer receipt. Verify successful terminal,

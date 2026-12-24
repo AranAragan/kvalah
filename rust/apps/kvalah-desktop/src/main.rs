@@ -518,6 +518,8 @@ async fn main() -> io::Result<()> {
                     | "--memory-campaign-readiness"
                     | "--memory-campaign-observation-request"
                     | "--memory-campaign-assemble-readiness"
+                    | "--memory-campaign-phone-prepare"
+                    | "--memory-campaign-phone-status"
                     | "--memory-campaign-phone-start"
                     | "--memory-campaign-phone-refresh"
                     | "--fragment-consent"

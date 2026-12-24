@@ -18,6 +18,8 @@ pub enum Status {
     // A pinned leaf alone does not verify the observation's signature or scope.
     SignedObservation {
         observation: Value,
+        #[serde(skip)]
+        original: Vec<u8>,
     },
     SavedOutcome {
         outcome: Value,
@@ -109,7 +111,8 @@ pub fn status(raw: &str, pin: &str, run: Option<&str>) -> io::Result<Status> {
                 payload: String,
                 signature: String,
             }
-            let observation = parse_unique_json(&base64(identity, 8192)?)?;
+            let original = base64(identity, 8192)?;
+            let observation = parse_unique_json(&original)?;
             let envelope: Envelope = serde_json::from_value(observation.clone())?;
             let leaf = base64(&envelope.leaf, 1024)?;
             base64(&envelope.payload, 4096)?;
@@ -119,7 +122,10 @@ pub fn status(raw: &str, pin: &str, run: Option<&str>) -> io::Result<Status> {
                     "Android readiness leaf differs from the enrolled pin",
                 ));
             }
-            return Ok(Status::SignedObservation { observation });
+            return Ok(Status::SignedObservation {
+                observation,
+                original,
+            });
         }
     }
     if identity != pin {
@@ -195,6 +201,28 @@ mod tests {
             Status::SavedOutcome { original: raw, .. } if raw == original
         ));
         assert!(status(&saved, &pin, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn readiness_status_preserves_the_original_signed_envelope() -> io::Result<()> {
+        let leaf = b"test leaf";
+        let pin = hex(&hash(leaf));
+        let original = format!(
+            "{{\n  \"signature\":\"{}\", \"payload\":\"{}\", \"leaf\":\"{}\"\n}}",
+            STANDARD.encode(b"signature"),
+            STANDARD.encode(b"payload"),
+            STANDARD.encode(leaf),
+        );
+        let reply = format!(
+            "Broadcast completed: result=0, data=\"ready_{}\"\n",
+            STANDARD.encode(&original)
+        );
+        assert!(matches!(
+            status(&reply, &pin, Some("0123456789abcdef"))?,
+            Status::SignedObservation { original: raw, .. } if raw == original.as_bytes()
+        ));
+        assert!(status(&reply, &"0".repeat(64), Some("0123456789abcdef")).is_err());
         Ok(())
     }
 }

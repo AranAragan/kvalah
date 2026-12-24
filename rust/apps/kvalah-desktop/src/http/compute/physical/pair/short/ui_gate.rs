@@ -315,7 +315,7 @@ pub(in super::super) fn prepare_phone(
         grant.generation,
         &candidate.candidate.observer,
     )?;
-    let submitted = phone::prepare_ui(
+    let submitted = phone::prepare_scoped(
         launch.authority,
         peer,
         &launch.recipe.packet.protocol,
@@ -378,7 +378,7 @@ pub(in super::super) fn start_phone(
         &build.android_apk,
         &build.providers[&Role::S21],
     )?;
-    let handset = phone::ui_ready(
+    let handset = phone::prepared_readiness(
         launch.authority,
         peer,
         &launch.recipe.packet.protocol,
