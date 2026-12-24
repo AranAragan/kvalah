@@ -153,6 +153,9 @@ fn quota_calibration_replays_the_raw_ledger_and_rejects_mutations() -> std::io::
     for file in files {
         anchors["snapshots"][file] = json!(sha256(&fs::read(primary.join(file))?).to_string());
     }
+    let journal = primary.join("TRANSITIONS.json");
+    let original_journal = fs::read(&journal)?;
+    anchors["journal_sha256"] = json!(sha256(&original_journal).to_string());
     fs::write(&anchor_file, serde_json::to_vec(&anchors)?)?;
     let review = |path: &std::path::Path| {
         tool("--memory-review-quota-calibration")
@@ -169,6 +172,7 @@ fn quota_calibration_replays_the_raw_ledger_and_rejects_mutations() -> std::io::
     let report: Value = serde_json::from_slice(&accepted.stdout)?;
     assert_eq!(report["physical_observation"], false);
     assert_eq!(report["quota_gate_credit"], false);
+    assert_eq!(report["transaction_journal_verified"], true);
     assert_eq!(
         report["primary_snapshots"]["zero-wire.json"]["charged_bytes"],
         0
@@ -177,6 +181,19 @@ fn quota_calibration_replays_the_raw_ledger_and_rejects_mutations() -> std::io::
         report["primary_snapshots"]["unknown-wire.json"]["charged_bytes"],
         1_846_033
     );
+
+    let mut changed: Value = serde_json::from_slice(&original_journal)?;
+    changed[0]["day"] = json!(3041);
+    let changed = serde_json::to_vec(&changed)?;
+    fs::write(&journal, &changed)?;
+    anchors["journal_sha256"] = json!(sha256(&changed).to_string());
+    fs::write(&anchor_file, serde_json::to_vec(&anchors)?)?;
+    let result = review(&primary)?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("primary quota transaction differs"));
+    fs::write(&journal, &original_journal)?;
+    anchors["journal_sha256"] = json!(sha256(&original_journal).to_string());
+    fs::write(&anchor_file, serde_json::to_vec(&anchors)?)?;
 
     let altered = root.path().join("altered");
     fs::create_dir(&altered)?;

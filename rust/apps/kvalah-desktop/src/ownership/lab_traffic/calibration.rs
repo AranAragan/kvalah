@@ -1,7 +1,7 @@
 use super::{Directory, FILE, LIMIT, Ledger, denied, transaction_at};
 use crate::memory_evidence::{read_member, string_map};
 use kvalah_protocol::hash::sha256;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+    time::Instant,
 };
 
 const BOUND: u64 = 1_846_033;
@@ -23,6 +24,85 @@ const REJECTED: &str = "lot-rejected.json";
 const ZERO: &str = "zero-wire.json";
 const DUPLICATE: &str = "duplicate-receipt.json";
 const UNKNOWN: &str = "unknown-wire.json";
+const JOURNAL: &str = "TRANSITIONS.json";
+
+struct Transition {
+    event: &'static str,
+    day: u32,
+    before: &'static str,
+    after: &'static str,
+    denied: bool,
+}
+
+const TRANSITIONS: [Transition; 7] = [
+    Transition {
+        event: "backward-day",
+        day: DAY - 1,
+        before: INITIAL,
+        after: BACKWARD,
+        denied: true,
+    },
+    Transition {
+        event: "forward-roll",
+        day: DAY + 1,
+        before: INITIAL,
+        after: FORWARD,
+        denied: false,
+    },
+    Transition {
+        event: "restart",
+        day: DAY + 1,
+        before: FORWARD,
+        after: RESTART,
+        denied: false,
+    },
+    Transition {
+        event: "lot-rejected",
+        day: DAY + 1,
+        before: RESTART,
+        after: REJECTED,
+        denied: true,
+    },
+    Transition {
+        event: "zero-wire",
+        day: DAY + 1,
+        before: REJECTED,
+        after: ZERO,
+        denied: false,
+    },
+    Transition {
+        event: "duplicate-receipt",
+        day: DAY + 1,
+        before: ZERO,
+        after: DUPLICATE,
+        denied: false,
+    },
+    Transition {
+        event: "unknown-wire",
+        day: DAY + 1,
+        before: INITIAL,
+        after: UNKNOWN,
+        denied: false,
+    },
+];
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct JournalRow {
+    event: String,
+    day: u32,
+    sequence: usize,
+    before: String,
+    after: String,
+    before_sha256: String,
+    after_sha256: String,
+    rejected: bool,
+    observed_ns: u64,
+}
+
+fn ledger_digest(value: &Value) -> io::Result<&str> {
+    value["ledger_sha256"].as_str().ok_or_else(denied)
+}
 
 fn summary(raw: &[u8], ledger: &Ledger) -> io::Result<Value> {
     let mut pending = ledger
@@ -56,6 +136,9 @@ fn capture(root: &Directory, output: Option<&Directory>, member: &str) -> io::Re
 
 /// Exercise real ledger transitions with an isolated clock and fresh temporary profiles.
 fn calibrate(output: Option<&Directory>) -> io::Result<Value> {
+    let started = Instant::now();
+    let prior_day = DAY - 1;
+    let next_day = DAY + 1;
     let private = tempfile::tempdir()?;
     let open = || Directory::open(private.path()).map_err(io::Error::other);
     let complete = |root: &Directory, day, actual| {
@@ -70,36 +153,60 @@ fn calibrate(output: Option<&Directory>) -> io::Result<Value> {
     };
     let snapshot = |member| capture(&open()?, output, member);
     let mut samples = Vec::new();
-    let mut record = |event, before, after, rejected| {
-        samples.push(json!({"event":event,"before":before,"after":after,"rejected":rejected}));
+    let mut journal = Vec::new();
+    let mut record = |event, day, before: &Value, after: &Value, rejected| {
+        let sequence = journal.len();
+        let plan = TRANSITIONS
+            .get(sequence)
+            .filter(|row| row.event == event && row.day == day)
+            .ok_or_else(denied)?;
+        journal.push(JournalRow {
+            sequence,
+            event: plan.event.into(),
+            day,
+            before: plan.before.into(),
+            after: plan.after.into(),
+            before_sha256: ledger_digest(before)?.into(),
+            after_sha256: ledger_digest(after)?.into(),
+            rejected,
+            observed_ns: started
+                .elapsed()
+                .as_nanos()
+                .try_into()
+                .map_err(io::Error::other)?,
+        });
+        if !matches!(event, "zero-wire" | "unknown-wire") {
+            samples.push(json!({"event":event,"before":before,"after":after,"rejected":rejected}));
+        }
+        Ok::<_, io::Error>(())
     };
 
     setup(&open()?)?;
     let initial = snapshot(INITIAL)?;
-    let rejected = transaction_at(&open()?, || Ok(DAY - 1), |_| Ok(())).is_err();
+    let rejected = transaction_at(&open()?, || Ok(prior_day), |_| Ok(())).is_err();
     let backward = snapshot(BACKWARD)?;
     if !rejected || backward != initial {
         return Err(denied());
     }
-    record("backward-day", initial.clone(), backward, rejected);
+    record("backward-day", prior_day, &initial, &backward, rejected)?;
 
-    transaction_at(&open()?, || Ok(DAY + 1), |_| Ok(()))?;
+    transaction_at(&open()?, || Ok(next_day), |_| Ok(()))?;
     let rolled = snapshot(FORWARD)?;
     if rolled["day"] != DAY + 1 || rolled["open_bytes"] != BOUND || rolled["charged_bytes"] != BOUND
     {
         return Err(denied());
     }
-    record("forward-roll", initial, rolled.clone(), false);
+    record("forward-roll", next_day, &initial, &rolled, false)?;
 
     let restarted = snapshot(RESTART)?;
     if restarted != rolled {
         return Err(denied());
     }
-    record("restart", rolled, restarted.clone(), false);
+    record("restart", next_day, &rolled, &restarted, false)?;
 
     let rejected = transaction_at(
         &open()?,
-        || Ok(DAY + 1),
+        || Ok(next_day),
         |ledger| ledger.reserve_exact(BOUND, &[("other-role-a", 1), ("other-role-b", 1)]),
     )
     .is_err();
@@ -107,11 +214,18 @@ fn calibrate(output: Option<&Directory>) -> io::Result<Value> {
     if !rejected || after_rejected != restarted {
         return Err(denied());
     }
-    record("lot-rejected", restarted, after_rejected, rejected);
+    record(
+        "lot-rejected",
+        next_day,
+        &restarted,
+        &after_rejected,
+        rejected,
+    )?;
 
-    complete(&open()?, DAY + 1, Some(0))?;
+    complete(&open()?, next_day, Some(0))?;
     let zero_wire = snapshot(ZERO)?;
-    complete(&open()?, DAY + 1, Some(0))?;
+    record("zero-wire", next_day, &after_rejected, &zero_wire, false)?;
+    complete(&open()?, next_day, Some(0))?;
     let duplicate = snapshot(DUPLICATE)?;
     if duplicate != zero_wire
         || duplicate["open_reservations"] != 0
@@ -119,15 +233,32 @@ fn calibrate(output: Option<&Directory>) -> io::Result<Value> {
     {
         return Err(denied());
     }
-    record("duplicate-receipt", zero_wire.clone(), duplicate, false);
+    record("duplicate-receipt", next_day, &zero_wire, &duplicate, false)?;
 
     let uncertain_root = tempfile::tempdir()?;
     let uncertain = Directory::open(uncertain_root.path()).map_err(io::Error::other)?;
     setup(&uncertain)?;
-    complete(&uncertain, DAY + 1, None)?;
+    let unknown_before = capture(&uncertain, None, INITIAL)?;
+    if unknown_before != initial {
+        return Err(denied());
+    }
+    complete(&uncertain, next_day, None)?;
     let unknown_wire = capture(&uncertain, output, UNKNOWN)?;
     if unknown_wire["open_reservations"] != 0 || unknown_wire["charged_bytes"] != BOUND {
         return Err(denied());
+    }
+    record(
+        "unknown-wire",
+        next_day,
+        &unknown_before,
+        &unknown_wire,
+        false,
+    )?;
+    let raw_journal = serde_json::to_vec(&journal)?;
+    if let Some(output) = output {
+        output
+            .create(JOURNAL, &raw_journal)
+            .map_err(io::Error::other)?;
     }
 
     Ok(json!({
@@ -136,6 +267,7 @@ fn calibrate(output: Option<&Directory>) -> io::Result<Value> {
         "physical_observation": false,
         "fixture_limit_bytes": BOUND,
         "samples": samples,
+        "transaction_journal_sha256": sha256(&raw_journal).to_string(),
         "simulated_zero_wire": zero_wire,
         "simulated_unknown_wire": unknown_wire,
     }))
@@ -175,6 +307,8 @@ struct Anchors {
     collector_sha256: String,
     #[serde(deserialize_with = "string_map")]
     snapshots: BTreeMap<String, String>,
+    #[serde(default)]
+    journal_sha256: Option<String>,
 }
 
 fn hex_digest(value: &str, length: usize) -> bool {
@@ -257,6 +391,47 @@ fn replay(dir: &Directory, anchors: &Anchors) -> io::Result<Value> {
             )));
         }
     }
+    let transaction_journal_verified = anchors
+        .journal_sha256
+        .as_ref()
+        .map(|pin| {
+            let raw = dir
+                .read(JOURNAL, LIMIT as u64)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("primary quota transaction journal missing"))?;
+            if sha256(&raw).to_string() != *pin {
+                return Err(io::Error::other(
+                    "primary quota transaction journal changed",
+                ));
+            }
+            let rows: Vec<JournalRow> = serde_json::from_slice(&raw)?;
+            if rows.len() != TRANSITIONS.len()
+                || rows
+                    .windows(2)
+                    .any(|pair| pair[0].observed_ns > pair[1].observed_ns)
+            {
+                return Err(io::Error::other("primary quota journal sequence differs"));
+            }
+            for (sequence, (row, plan)) in rows.iter().zip(TRANSITIONS).enumerate() {
+                if row.sequence != sequence
+                    || row.event != plan.event
+                    || row.day != plan.day
+                    || row.before != plan.before
+                    || row.after != plan.after
+                    || row.rejected != plan.denied
+                    || row.before_sha256 != ledger_digest(&evidence[plan.before])?
+                    || row.after_sha256 != ledger_digest(&evidence[plan.after])?
+                {
+                    return Err(io::Error::other(format!(
+                        "primary quota transaction differs ({})",
+                        plan.event
+                    )));
+                }
+            }
+            Ok::<_, io::Error>(true)
+        })
+        .transpose()?
+        .unwrap_or(false);
     Ok(json!({
         "kind": ORIGIN,
         "commit": anchors.commit,
@@ -264,6 +439,7 @@ fn replay(dir: &Directory, anchors: &Anchors) -> io::Result<Value> {
         "collector_sha256": anchors.collector_sha256,
         "fixture_limit_bytes": BOUND,
         "primary_snapshots": evidence,
+        "transaction_journal_verified": transaction_journal_verified,
         "physical_observation": false,
         "quota_gate_credit": false,
     }))

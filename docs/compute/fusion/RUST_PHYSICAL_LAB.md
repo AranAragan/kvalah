@@ -559,10 +559,12 @@ exercises the on-disk store, retry and corruption check. An input with the
 wrong digest is refused before the cache directory is created.
 
 The quota calibration exercises the ledger with an isolated clock and
-disposable files. The optional output directory retains the eight primary
-ledger snapshots. The review command verifies their externally pinned
-hashes and checks the transitions from the raw ledgers. This evidence covers
-the isolated fixture and contributes zero physical quota credit. The wire
+disposable files. The optional output directory retains eight primary ledger
+snapshots and `TRANSITIONS.json` with the observed operation order, local dates
+and before/after digests. The review command checks the raw ledgers against
+external pins and verifies the journal when the anchors include
+`journal_sha256`. Evidence from this isolated fixture contributes zero
+physical quota credit. The wire
 account on Android evaluates reservations, day changes and settlement in the
 packaged Rust process. The service supplies its local date and the exact
 previous journal bytes, then persists a successful transition with AtomicFile.
